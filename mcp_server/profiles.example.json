@@ -1,0 +1,20 @@
+{
+  "_comment": "复制为 profiles.local.json（已被 .gitignore 忽略），按需填写。口令不要直接写在这里也可以：用 env_file + key 从受保护的 env 文件读取；AI 只能看到 profile 名。",
+  "nas-watcher": {
+    "username": "your-user",
+    "env_file": "/path/to/your/secrets.env",
+    "key": "NAS_LOGIN_PASSWORD",
+    "login_prompt": "login:\\s*",
+    "password_prompt": "Password:\\s*",
+    "success_pattern": "[$#]\\s*$",
+    "timeout": 8
+  },
+  "board-demo": {
+    "username": "root",
+    "password": "admin",
+    "login_prompt": "Login:\\s*",
+    "password_prompt": "Password:\\s*",
+    "success_pattern": "WAP>\\s*",
+    "timeout": 5
+  }
+}

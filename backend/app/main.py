@@ -1,0 +1,439 @@
+"""FastAPI 入口：REST + 事件 WebSocket + 终端 WebSocket + 静态前端托管。"""
+import asyncio
+import hashlib
+import ipaddress
+import re
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+from . import config, netscan
+from .ai_telnet import AiTelnetSession
+from .board_sim import BoardSimulator
+from .bus import EventBus
+from .flasher import DemoMulticastFlasher
+from .models import demo_boards
+from .telnet_session import TelnetSession
+from .tftp_server import TftpServer
+from .workflow import WorkflowManager
+
+DIST_DIR = config.PROJECT_DIR / "frontend" / "dist"
+
+
+class Ctx:
+    def __init__(self, bus, boards, tftp, sim, flasher, wf):
+        self.bus = bus
+        self.boards = boards
+        self.tftp = tftp
+        self.sim = sim
+        self.flasher = flasher
+        self.wf = wf
+        self.ai_sessions: dict[str, AiTelnetSession] = {}
+
+
+async def close_ai_sessions(c: Ctx) -> None:
+    sessions = list(c.ai_sessions.values())
+    c.ai_sessions.clear()
+    for s in sessions:
+        try:
+            await s.close()
+        except Exception:
+            pass
+
+
+def list_firmware() -> list[dict]:
+    out = []
+    if config.FIRMWARE_DIR.exists():
+        for p in sorted(config.FIRMWARE_DIR.glob("*.bin")):
+            out.append({"name": p.name, "size": p.stat().st_size,
+                        "md5": hashlib.md5(p.read_bytes()).hexdigest()})
+    return out
+
+
+def snapshot(ctx: Ctx) -> dict:
+    return {
+        "boards": [b.public() for b in ctx.boards],
+        "flows": ctx.wf.flows,
+        "tftp": {**ctx.tftp.info(), "pc_ip": config.PC_IP_DISPLAY},
+        "firmware": list_firmware(),
+        "pc_ip": config.PC_IP_DISPLAY,
+        "sim": {
+            "mode": "demo",
+            "note": "当前为纯软件演示环境：单板为虚拟 Telnet/TFTP 对端，"
+                    "组播冲包为占位协议（BFL1），真实协议抓包后替换 flasher。",
+        },
+    }
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    bus = EventBus()
+    boards = demo_boards()
+    tftp = TftpServer(bus, config.FIRMWARE_DIR, config.TFTP_PREFERRED_PORT,
+                      config.TFTP_FALLBACK_PORT)
+    sim = BoardSimulator(boards, bus, tftp)
+    tftp.resolve_board = sim.resolve_tftp_board
+    await tftp.start()
+    await sim.start()
+    flasher = DemoMulticastFlasher(sim, config.FIRMWARE_DIR)
+    wf = WorkflowManager(sim, flasher, tftp, bus, config.FIRMWARE_DIR)
+    ctx = Ctx(bus, boards, tftp, sim, flasher, wf)
+    app.state.ctx = ctx
+    bus.publish("log", scope="system", board_id=None, level="info",
+                text=f"演示环境已启动：TFTP 监听 {config.TFTP_PREFERRED_PORT} 端口"
+                     f"（实际 {tftp.port}），{len(boards)} 块虚拟单板已注册")
+    yield
+    await close_ai_sessions(ctx)
+    await wf.cancel_all()
+    await sim.stop()
+    await tftp.stop()
+
+
+app = FastAPI(title="Board Toolkit DEMO", lifespan=lifespan)
+
+
+def ctx() -> Ctx:
+    return app.state.ctx
+
+
+class RunRequest(BaseModel):
+    firmware: str
+
+
+async def probe_tcp(host: str, port: int, timeout: float = 0.25) -> bool:
+    try:
+        _, w = await asyncio.wait_for(asyncio.open_connection(host, port), timeout)
+        w.close()
+        try:
+            await w.wait_closed()
+        except Exception:
+            pass
+        return True
+    except Exception:
+        return False
+
+
+@app.get("/api/state")
+async def api_state():
+    return JSONResponse(snapshot(ctx()))
+
+
+@app.post("/api/scan")
+async def api_scan():
+    c = ctx()
+    await asyncio.sleep(0.35)
+    results = []
+    for b in c.boards:
+        t0 = time.perf_counter()
+        up = await probe_tcp(config.SIM_HOST, b.telnet_port, 0.25)
+        rtt = round(b.ping_ms + (time.perf_counter() - t0) * 1000 * 0.05, 1)
+        results.append({
+            "id": b.id, "ip": b.ip, "mac": b.mac, "sn": b.sn, "model": b.model,
+            "vendor": b.vendor, "twofa": b.twofa, "telnet_open": up, "ping_ms": rtt,
+        })
+    c.bus.publish("log", scope="scan", board_id=None, level="info",
+                  text=f"扫描 192.168.1.0/24 完成：发现 {len(results)} 台单板（按 MAC OUI 过滤 {results[0]['vendor']}）")
+    c.bus.publish("scan.done", boards=results)
+    return {"ok": True, "boards": results, "count": len(results), "scan_ms": 412}
+
+
+@app.post("/api/boards/{board_id}/run")
+async def api_run(board_id: str, req: RunRequest):
+    c = ctx()
+    try:
+        c.wf.start(board_id, req.firmware)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from None
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"ok": True}
+
+
+@app.post("/api/reset")
+async def api_reset():
+    c = ctx()
+    await close_ai_sessions(c)
+    await c.wf.cancel_all()
+    for bid in c.sim.order:
+        c.tftp.cancel_if_board_reset(bid)
+    await c.sim.reset_all()
+    payload = snapshot(c)
+    c.bus.publish("snapshot", **payload)
+    c.bus.publish("log", scope="system", board_id=None, level="info", text="演示环境已重置")
+    return {"ok": True}
+
+
+@app.get("/api/logs")
+async def api_logs(limit: int = 50, scope: str | None = None, board_id: str | None = None):
+    c = ctx()
+    items = c.bus.recent_logs(limit, scope or None, board_id or None)
+    return {"ok": True, "logs": [{"ts": e["ts"], **e["payload"]} for e in items]}
+
+
+class TelnetSessionOpenRequest(BaseModel):
+    board_id: str | None = None
+    host: str | None = None
+    port: int = 23
+
+
+class TelnetExpectRequest(BaseModel):
+    pattern: str
+    timeout: float = 5.0
+    consume: bool = True
+
+
+class TelnetSendRequest(BaseModel):
+    text: str
+    newline: bool = True
+
+
+@app.post("/api/telnet/sessions")
+async def api_telnet_open(req: TelnetSessionOpenRequest):
+    """为 AI / MCP 打开一条可编程 Telnet 会话（虚拟单板用 board_id，真实主机用 host+port）。"""
+    c = ctx()
+    board = None
+    display_host = ""
+    if req.board_id:
+        board = c.sim.boards.get(req.board_id)
+        if board is None:
+            raise HTTPException(status_code=404, detail=f"未知单板: {req.board_id}")
+        if not c.sim.is_telnet_up(board.id):
+            raise HTTPException(status_code=409,
+                                detail=f"{board.name} 的 Telnet 当前不可达，请先执行一键流程（组播冲包）")
+        host, port = config.SIM_HOST, board.telnet_port
+        display_host = board.ip
+    else:
+        if not req.host:
+            raise HTTPException(status_code=400, detail="需要 board_id 或 host")
+        host = req.host.strip()
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            if not re.fullmatch(r"[A-Za-z0-9.\-]{1,253}", host):
+                raise HTTPException(status_code=400, detail="非法 host") from None
+        port = int(req.port)
+        if not (1 <= port <= 65535):
+            raise HTTPException(status_code=400, detail="非法端口")
+        display_host = host
+    try:
+        inst = await AiTelnetSession.open(host, port, board_id=req.board_id, timeout=5)
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=502, detail=f"连接 {display_host}:{port} 失败: {exc}") from None
+    initial = await inst.wait_initial(1.0)
+    c.ai_sessions[inst.id] = inst
+    c.bus.publish("log", scope="ai", board_id=req.board_id, level="info",
+                  text=f"AI 打开 Telnet 会话 → {display_host}:{port}（session {inst.id}）")
+    return {"ok": True, "session_id": inst.id, "host": display_host, "port": port,
+            "board_id": req.board_id, "initial_output": initial}
+
+
+@app.get("/api/telnet/sessions")
+async def api_telnet_sessions():
+    c = ctx()
+    return {"ok": True, "sessions": [s.info() for s in c.ai_sessions.values() if not s.closed]}
+
+
+@app.post("/api/telnet/sessions/{session_id}/expect")
+async def api_telnet_expect(session_id: str, req: TelnetExpectRequest):
+    c = ctx()
+    inst = c.ai_sessions.get(session_id)
+    if inst is None:
+        raise HTTPException(status_code=404, detail="未知会话（可能已关闭）")
+    try:
+        res = await inst.expect(req.pattern, timeout=req.timeout, consume=req.consume)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from None
+    return {"ok": True, "session_id": session_id, **res}
+
+
+@app.post("/api/telnet/sessions/{session_id}/send")
+async def api_telnet_send(session_id: str, req: TelnetSendRequest):
+    c = ctx()
+    inst = c.ai_sessions.get(session_id)
+    if inst is None:
+        raise HTTPException(status_code=404, detail="未知会话（可能已关闭）")
+    try:
+        res = await inst.send(req.text, newline=req.newline)
+    except RuntimeError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from None
+    return {"ok": True, "session_id": session_id, **res}
+
+
+@app.delete("/api/telnet/sessions/{session_id}")
+async def api_telnet_close(session_id: str):
+    c = ctx()
+    inst = c.ai_sessions.pop(session_id, None)
+    if inst is None:
+        raise HTTPException(status_code=404, detail="未知会话（可能已关闭）")
+    await inst.close()
+    return {"ok": True, "closed": session_id}
+
+
+class NetScanRequest(BaseModel):
+    cidr: str
+
+
+@app.get("/api/net/interfaces")
+async def api_net_interfaces():
+    return {"ok": True, "interfaces": netscan.list_interfaces()}
+
+
+@app.post("/api/net/scan")
+async def api_net_scan(req: NetScanRequest):
+    c = ctx()
+    cidr = req.cidr.strip()
+    try:
+        net = ipaddress.ip_network(cidr, strict=False)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"非法的网段: {cidr}") from exc
+    if net.num_addresses > 2048:
+        raise HTTPException(status_code=400, detail="网段过大（最多 /21）")
+    c.bus.publish("log", scope="scan", board_id=None, level="info",
+                  text=f"开始真实扫描 {net}（ICMP + TCP 补探 + ARP + 端口/横幅）")
+    try:
+        result = await netscan.scan_subnet(str(net))
+    except Exception as exc:  # noqa: BLE001
+        c.bus.publish("log", scope="scan", board_id=None, level="error", text=f"扫描失败: {exc}")
+        raise HTTPException(status_code=500, detail=f"扫描失败: {exc}") from exc
+    c.bus.publish(
+        "log", scope="scan", board_id=None, level="info",
+        text=f"真实扫描完成：{result['cidr']} 发现 {result['alive_count']} 台设备（{result['duration_ms']} ms）")
+    c.bus.publish("net.scan.result", **result)
+    return {"ok": True, **result}
+
+
+@app.websocket("/ws/net/terminal/{ip}")
+async def ws_net_terminal(ws: WebSocket, ip: str):
+    """真实主机的 Telnet 终端（默认 23 端口，可用 ?port= 覆盖）。"""
+    await ws.accept()
+    try:
+        ipaddress.ip_address(ip)
+    except ValueError:
+        await ws.send_text("\r\n[错误] 非法 IP 地址\r\n")
+        await ws.close()
+        return
+    port = ws.query_params.get("port")
+    try:
+        port_num = int(port) if port else 23
+        if not (1 <= port_num <= 65535):
+            raise ValueError
+    except ValueError:
+        await ws.send_text("\r\n[错误] 非法端口\r\n")
+        await ws.close()
+        return
+    await _relay_telnet(ws, ip, port_num, label=f"{ip}:{port_num}")
+
+
+@app.websocket("/ws/events")
+async def ws_events(ws: WebSocket):
+    await ws.accept()
+    c = ctx()
+    q = c.bus.subscribe()
+    await ws.send_json({"type": "init", "payload": snapshot(c), "ts": time.time()})
+
+    async def recv_loop() -> None:
+        while True:
+            msg = await ws.receive()
+            if msg.get("type") == "websocket.disconnect":
+                return
+
+    recv_task = asyncio.create_task(recv_loop())
+    try:
+        while True:
+            get_task = asyncio.create_task(q.get())
+            done, pending = await asyncio.wait({get_task, recv_task}, return_when=asyncio.FIRST_COMPLETED)
+            if recv_task in done:
+                get_task.cancel()
+                break
+            ev = get_task.result()
+            await ws.send_json(ev)
+    except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError, ConnectionError):
+        pass
+    finally:
+        recv_task.cancel()
+        c.bus.unsubscribe(q)
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+@app.websocket("/ws/terminal/{board_id}")
+async def ws_terminal(ws: WebSocket, board_id: str):
+    await ws.accept()
+    c = ctx()
+    board = c.sim.boards.get(board_id)
+    if board is None:
+        await ws.send_text("\r\n[错误] 未知单板\r\n")
+        await ws.close()
+        return
+    if not c.sim.is_telnet_up(board_id):
+        await ws.send_text(f"\r\n\x1b[33m[提示] {board.name} 的 Telnet 端口不可达，"
+                           f"请先执行「组播冲包」或一键恢复流程。\x1b[0m\r\n")
+        await ws.close()
+        return
+
+    await _relay_telnet(ws, config.SIM_HOST, board.telnet_port, label=board.name)
+
+
+async def _relay_telnet(ws: WebSocket, host: str, port: int, label: str = "") -> None:
+    """把一条 Telnet 会话（字节流经 TelnetCodec 协商/剥离）桥接到浏览器 xterm.js。"""
+    rx: asyncio.Queue[str] = asyncio.Queue()
+    try:
+        session = await TelnetSession.open(host, port, timeout=5, on_data=rx.put_nowait)
+    except Exception as exc:  # noqa: BLE001
+        await ws.send_text(f"\r\n\x1b[31m[错误] 无法连接 {label or host}:{port}：{exc}\x1b[0m\r\n")
+        try:
+            await ws.close()
+        except Exception:
+            pass
+        return
+
+    async def to_ws() -> None:
+        while True:
+            text = await rx.get()
+            await ws.send_text(text)
+
+    async def from_ws() -> None:
+        while True:
+            data = await ws.receive_text()
+            await session.send_raw(data.encode("utf-8"))
+
+    tasks = [asyncio.create_task(to_ws()), asyncio.create_task(from_ws())]
+    try:
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+    except (WebSocketDisconnect, RuntimeError, asyncio.CancelledError):
+        pass
+    finally:
+        for t in tasks:
+            t.cancel()
+        await session.close()
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
+
+if DIST_DIR.exists():
+    assets = DIST_DIR / "assets"
+    if assets.exists():
+        app.mount("/assets", StaticFiles(directory=str(assets)), name="assets")
+
+
+@app.get("/")
+async def index():
+    index_file = DIST_DIR / "index.html"
+    if index_file.exists():
+        return FileResponse(str(index_file))
+    return JSONResponse({
+        "message": "前端尚未构建：请在 frontend 目录执行 npm install && npm run build，"
+                   "或使用 vite dev server (5173) 开发。",
+        "api": "/api/state",
+    })

@@ -1,0 +1,19 @@
+# 运行环境与依赖
+.venv/
+node_modules/
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# 构建产物（npm run build 生成）
+frontend/dist/
+
+# 本地凭据档案（含口令或口令来源路径）
+mcp_server/profiles.local.json
+
+# 本地工作数据：项目日志、截图、录制脚本与实录视频（含局域网画面）
+.workbuddy/
+docs/demo/
+*.miora
+
+.DS_Store
