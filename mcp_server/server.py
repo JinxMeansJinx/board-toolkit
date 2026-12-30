@@ -43,7 +43,7 @@ PLAYBOOK = """# Board Toolkit 操作手册（给 AI 的 playbook）
 - `get_logs`：最近事件日志（可按 scope=scan/tftp/flow/sim/system/ai、board_id 过滤）。
 
 ## 二、扫描真实局域网
-1. 调 `scan_network(cidr="")`：不传 cidr 时自动用本机默认网卡的网段（例如 192.168.1.0/24，/24 约 2~4 秒）。
+1. 调 `scan_network(cidr="")`：不传 cidr 时自动选本机 192.168.* 实体网卡的 /24 网段；只允许 192.168.0.0/16 内网段、最多 /22（/24 约 1~3 秒）。
 2. 结果每台设备包含：ip、mac、vendor、ping_ms、role、open_ports（port/service/banner）。
 3. 识别要点：
    - 23 端口开放 → 可用 `telnet_open(host=ip, port=23)` 打开真实 Telnet 会话；
@@ -189,8 +189,8 @@ async def list_local_interfaces() -> dict:
 
 
 @mcp.tool(description=(
-    "扫描真实局域网：ICMP 扫段 + 禁 ping 设备 TCP 补探 + SendARP 取 MAC + 常见端口与横幅识别（免管理员）。"
-    "cidr 留空时自动使用本机默认（非虚拟）网卡所在网段。返回在线主机列表（ip/mac/vendor/ping_ms/role/open_ports）。"
+    "扫描真实局域网（只允许 192.168.0.0/16 内网段，默认 /24，最大 /22）：ICMP 扫段 + 禁 ping 设备 TCP 补探 + SendARP 取 MAC + 常见端口与横幅识别（免管理员）。"
+    "cidr 留空时自动选本机 192.168.* 实体网卡的 /24。返回在线主机列表（ip/mac/vendor/ping_ms/role/open_ports）。"
     "发现 23 端口开放的主机后可用 telnet_open 连接。"
 ))
 async def scan_network(cidr: str = "") -> dict:
@@ -201,9 +201,14 @@ async def scan_network(cidr: str = "") -> dict:
             return err
         active = ifs.get("interfaces", [])
         if not active:
-            return {"ok": False, "error": "未找到可用网卡，请显式传入 cidr"}
-        pick = next((x for x in active if not x.get("virtual")), active[0])
-        target = pick.get("cidr", "")
+            return {"ok": False, "error": "未找到可用网卡，请显式传入 cidr（仅 192.168.*）"}
+        pick = (
+            next((x for x in active if x.get("supported") and not x.get("virtual") and x.get("up", True)), None)
+            or next((x for x in active if x.get("supported")), None)
+        )
+        if pick is None or not pick.get("cidr"):
+            return {"ok": False, "error": "本机没有 192.168.* 网卡；只允许扫描 192.168.0.0/16 内的网段，请显式传入如 192.168.1.0/24"}
+        target = pick["cidr"]
     data, err = await _post("/api/net/scan", {"cidr": target}, timeout=90.0)
     if err:
         return err

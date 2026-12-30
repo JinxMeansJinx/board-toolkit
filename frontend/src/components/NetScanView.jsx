@@ -3,6 +3,30 @@ import TerminalView from "./TerminalView.jsx";
 
 const TERM_STATUS = { connecting: "连接中…", connected: "已连接", closed: "已断开", idle: "未连接" };
 
+const CIDR_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/;
+
+// 前端校验：只允许 192.168.0.0/16，默认 /24，最大 /22（1024 地址）——与服务端规则一致
+function validateCidr(raw) {
+  const s = (raw || "").trim();
+  const m = s.match(CIDR_RE);
+  if (!m) return { error: "格式应为 192.168.x.0/24（只支持 192.168.* 网段）" };
+  const oct = m.slice(1, 5).map(Number);
+  if (oct.some((x) => x > 255)) return { error: "IP 段数字应在 0~255" };
+  if (oct[0] !== 192 || oct[1] !== 168) return { error: "只支持 192.168.* 网段（192.168.0.0/16）" };
+  const prefix = m[5] ? Number(m[5]) : 24;
+  if (prefix < 16 || prefix > 30) return { error: "前缀长度应在 /16 ~ /30" };
+  if (2 ** (32 - prefix) > 1024) return { error: "网段过大（最多 /22，约 1024 个地址），建议 /24" };
+  return { cidr: `${oct.join(".")}/${prefix}`, error: "" };
+}
+
+function ifaceLabel(it) {
+  const tags = [];
+  if (it.virtual) tags.push("虚拟");
+  if (!it.up) tags.push("未连接");
+  if (!it.supported) tags.push("非 192.168");
+  return `${it.name || it.desc || "网卡"} · ${it.ip}/${it.prefix}${tags.length ? `（${tags.join(" · ")}）` : ""}`;
+}
+
 function roleClass(role) {
   if (!role) return "";
   if (role.includes("NAS")) return "nas";
@@ -42,11 +66,14 @@ export default function NetScanView() {
   const autoScannedRef = useRef(false);
 
   const doScan = async (targetCidr) => {
-    const c = (targetCidr || cidr || "").trim();
-    if (!c) {
-      setError("请先选择网卡或填写网段");
+    const raw = (targetCidr ?? cidr ?? "").trim();
+    const v = validateCidr(raw);
+    if (v.error) {
+      setError(v.error);
       return;
     }
+    const c = v.cidr;
+    setCidr(c);
     setScanning(true);
     setError("");
     setExpanded(null);
@@ -75,11 +102,15 @@ export default function NetScanView() {
         if (!alive) return;
         const list = j.interfaces || [];
         setInterfaces(list);
-        const def = list.find((x) => !x.virtual) || list[0];
+        // 默认选 192.168.* 实体网卡；没有可扫网卡时只展示列表，不自动扫大网段
+        const def =
+          list.find((x) => x.supported && !x.virtual && x.up) ||
+          list.find((x) => x.supported) ||
+          list[0];
         if (def) {
           setIfaceKey(def.ip);
-          setCidr(def.cidr);
-          if (!autoScannedRef.current) {
+          setCidr(def.cidr || "");
+          if (def.supported && def.cidr && !autoScannedRef.current) {
             autoScannedRef.current = true;
             doScan(def.cidr);
           }
@@ -95,7 +126,12 @@ export default function NetScanView() {
   const onPickIface = (ip) => {
     setIfaceKey(ip);
     const it = interfaces.find((x) => x.ip === ip);
-    if (it) setCidr(it.cidr);
+    setResult(null);
+    setExpanded(null);
+    setError("");
+    if (!it) return;
+    setCidr(it.cidr || "");
+    if (it.supported && it.cidr) doScan(it.cidr);
   };
 
   const openTelnet = (ip, port = 23) => {
@@ -114,7 +150,7 @@ export default function NetScanView() {
           <div>
             <div className="panel-title">真实网段扫描 · 扫 IP</div>
             <div className="panel-sub">
-              对本机所在局域网做 ICMP 扫段 + 禁 ping 设备 TCP 补探 + SendARP 取 MAC + 端口/横幅识别（免管理员权限）
+              只扫 192.168.0.0/16 内网段（默认 /24 · 最多 /22）· ICMP 扫段 + 禁 ping 设备 TCP 补探 + SendARP 取 MAC + 端口/横幅识别（免管理员权限）
             </div>
           </div>
           <div className="scan-summary">
@@ -132,11 +168,11 @@ export default function NetScanView() {
 
         <div className="scan-toolbar">
           <div className="scan-field">
-            <span className="fw-label">本机网卡</span>
+            <span className="fw-label">本机网卡（{interfaces.length}）</span>
             <select className="select" value={ifaceKey} onChange={(e) => onPickIface(e.target.value)}>
               {interfaces.map((it) => (
                 <option key={it.ip} value={it.ip}>
-                  {it.name} · {it.ip}/{it.prefix} {it.virtual ? "（虚拟）" : ""}
+                  {ifaceLabel(it)}
                 </option>
               ))}
             </select>
@@ -146,9 +182,13 @@ export default function NetScanView() {
             <input
               className="input mono"
               value={cidr}
-              onChange={(e) => setCidr(e.target.value)}
+              onChange={(e) => {
+                setCidr(e.target.value);
+                if (error) setError("");
+              }}
               onKeyDown={(e) => e.key === "Enter" && !scanning && doScan()}
-              placeholder="192.168.1.0/24"
+              placeholder="192.168.1.0/24（只支持 192.168.*）"
+              maxLength={18}
               spellCheck={false}
             />
           </div>
@@ -171,6 +211,19 @@ export default function NetScanView() {
                 · MAC <code>{selectedIface.mac}</code>
               </>
             ) : null}
+            {selectedIface.virtual ? " · 虚拟网卡" : ""}
+            {selectedIface.up === false ? " · 未连接" : ""}
+            {" · 仅扫描 192.168.*，默认 /24（254 台）"}
+          </div>
+        )}
+        {selectedIface && !selectedIface.supported && (
+          <div className="banner warn">
+            当前网卡地址 {selectedIface.ip} 不在 192.168.* 网段，已限制扫描：请切换到 192.168.* 的网卡条目，或在上方手动填写 192.168.x.0/24。
+          </div>
+        )}
+        {interfaces.length > 0 && !interfaces.some((x) => x.supported) && (
+          <div className="banner warn">
+            未发现 192.168.* 网卡；本工具只允许扫描 192.168.0.0/16（最多 /22，建议 /24）。
           </div>
         )}
         {error && <div className="banner error">{error}</div>}

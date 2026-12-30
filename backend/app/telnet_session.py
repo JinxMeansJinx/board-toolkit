@@ -77,8 +77,14 @@ class TelnetSession:
         self.writer.write(text.encode("utf-8") + b"\r\n")
         await self.writer.drain()
 
-    async def send_raw(self, data: bytes) -> None:
+    async def send_raw(self, data: bytes, drain: bool = True) -> None:
         self.writer.write(data)
+        if not drain:
+            # 交互输入每次按键都 drain 代价高；仅在发送缓冲积压时才等待背压
+            transport = getattr(self.writer, "transport", None)
+            pending = transport.get_write_buffer_size() if transport else 0
+            if pending <= 65536:
+                return
         await self.writer.drain()
 
     async def close(self) -> None:

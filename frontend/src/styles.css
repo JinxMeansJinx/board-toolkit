@@ -1230,3 +1230,9 @@ code.hl {
   }
   .host-ports { grid-column: 1 / -1; }
 }
+
+.banner.warn {
+  background: rgba(255, 180, 84, 0.1);
+  border-color: rgba(255, 180, 84, 0.35);
+  color: #ffd08c;
+}

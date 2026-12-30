@@ -226,9 +226,17 @@ class BoardSimulator:
         st = {"stage": "login", "mode": "wap", "echo": True, "line": bytearray(),
               "last_cr": False, "closed": False}
 
+        outbuf = bytearray()
+
         async def send(text: str) -> None:
-            writer.write(text.encode("utf-8", errors="replace"))
-            await writer.drain()
+            # 只追加到输出缓冲，整块输入处理完再统一 flush，避免每个字符一次 write+drain
+            outbuf.extend(text.encode("utf-8", errors="replace"))
+
+        async def flush() -> None:
+            if outbuf:
+                writer.write(bytes(outbuf))
+                outbuf.clear()
+                await writer.drain()
 
         def prompt() -> str:
             if st["mode"] == "su":
@@ -356,6 +364,7 @@ class BoardSimulator:
         await send("\r\nDopra Linux (DEMO) login service\r\nLogin: ")
         try:
             while not st["closed"]:
+                await flush()
                 chunk = await reader.read(1024)
                 if not chunk:
                     break
@@ -390,9 +399,14 @@ class BoardSimulator:
                     st["line"].append(byte)
                     if st["echo"]:
                         await send(chr(byte))
+                await flush()
         except (ConnectionResetError, BrokenPipeError, asyncio.CancelledError, OSError):
             pass
         finally:
+            try:
+                await flush()
+            except Exception:
+                pass
             rt["writers"].discard(writer)
             try:
                 writer.close()

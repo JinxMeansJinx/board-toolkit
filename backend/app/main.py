@@ -290,13 +290,11 @@ async def api_net_scan(req: NetScanRequest):
     c = ctx()
     cidr = req.cidr.strip()
     try:
-        net = ipaddress.ip_network(cidr, strict=False)
+        net = netscan.normalize_target(cidr)
     except ValueError as exc:
-        raise HTTPException(status_code=400, detail=f"非法的网段: {cidr}") from exc
-    if net.num_addresses > 2048:
-        raise HTTPException(status_code=400, detail="网段过大（最多 /21）")
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     c.bus.publish("log", scope="scan", board_id=None, level="info",
-                  text=f"开始真实扫描 {net}（ICMP + TCP 补探 + ARP + 端口/横幅）")
+                  text=f"开始真实扫描 {net}（仅 192.168.* · 默认 /24）")
     try:
         result = await netscan.scan_subnet(str(net))
     except Exception as exc:  # noqa: BLE001
@@ -399,12 +397,19 @@ async def _relay_telnet(ws: WebSocket, host: str, port: int, label: str = "") ->
     async def to_ws() -> None:
         while True:
             text = await rx.get()
+            # 合并已到达的输出块，显著减少 WebSocket 帧数与 xterm.write 次数
+            while True:
+                try:
+                    text += rx.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             await ws.send_text(text)
 
     async def from_ws() -> None:
         while True:
             data = await ws.receive_text()
-            await session.send_raw(data.encode("utf-8"))
+            # 小包不逐个 drain（write 缓冲 + 背压检查在 send_raw 内处理）
+            await session.send_raw(data.encode("utf-8"), drain=False)
 
     tasks = [asyncio.create_task(to_ws()), asyncio.create_task(from_ws())]
     try:

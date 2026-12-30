@@ -35,16 +35,36 @@ cd frontend && npm install && npm run build && cd ..
    - `md5sum /tmp/manual.bin` 核对；`cat /proc/version`、`ls`、`exit` 等均可试。
 4. 「重置演示」恢复初始状态（G3 回到待冲包）。
 
-## 真实扫 IP（本机网段）
+## 真实扫 IP（仅 192.168.* 网段）
 
-顶部切换「真实扫 IP（本机网段）」：默认自动选中本机实体网卡所在网段并立即扫描（例如 `192.168.1.0/24`，约 2–3 秒）。
+顶部切换「真实扫 IP（本机网段）」：
 
-- 探测链路：`ICMP(IcmpSendEcho)` 并发扫段（等价 pinginfoview）→ 不响应 ping 的地址用少量 TCP 端口补探 → 在线地址 `SendARP` 取 MAC → 开放端口 + 横幅识别（SSH 版本、Telnet、HTTP Server、MySQL/PostgreSQL 等）。
-- 实测（局域网内一台绿联 NAS）：识别为「NAS / Linux（可 Telnet）」，MAC 厂商显示 `Ugreen 绿联`，端口与横幅正确识别 22/23/80/443/445/2222/3000/13306/15432、SSH 版本与 Telnet「IAC 选项协商」；同网段的网关与扫描机本身也一并列出。
-- 点击带 23 端口的行（如 NAS）的「Telnet 连接」，右侧打开真实 Telnet 终端（走 `/ws/net/terminal/{ip}?port=23`）；后端 `TelnetCodec` 正确应答 TTYPE/NAWS/ECHO 等协商，能对接标准 Linux telnetd（xinetd + login）。实测登录后 `hostname` / `uname -m` 正常返回。
+- **多网卡识别**：通过 Windows 原生 `GetAdaptersAddresses + GetIpAddrTable` 枚举本机全部 IPv4 网卡（实体/虚拟、多 IP、未连接都会列出并标注），**不启动 PowerShell**，不受控制台编码影响，实测枚举耗时约 20 ms。
+- **只扫 192.168.0.0/16**：每个网卡条目带有 `supported` 标记；默认自动选择 `192.168.*` 的实体网卡并只扫该地址所在的 **/24**（254 台），服务端同样强制校验：非 192.168.* 或大于 /22（1024 地址）直接返回 400；前端也会先拦截并提示。没有 192.168.* 网卡时不会自动扫描。
+- **探测链路**：`ICMP(IcmpSendEcho)` 并发扫段（等价 pinginfoview）→ 不响应 ping 的地址用 4 个常见端口的短超时 TCP 补探 → 在线地址 `SendARP` 取 MAC → 开放端口 + 横幅识别（SSH 版本、Telnet、HTTP Server、MySQL/PostgreSQL 等）。
+- 实测（局域网内一台绿联 NAS，`/24` 整段约 **1.5–1.9 秒**）：识别为「NAS / Linux（可 Telnet）」，MAC 厂商显示 `Ugreen 绿联`，端口与横幅正确识别 22/23/80/443/445/2222/3000/13306/15432、SSH 版本与 Telnet「IAC 选项协商」；同网段的网关与扫描机本身也一并列出。
+- **Telnet 终端**：点击带 23 端口的行（如 NAS）的「Telnet 连接」，右侧打开真实 Telnet 终端（走 `/ws/net/terminal/{ip}?port=23`）；后端 `TelnetCodec` 正确应答 TTYPE/NAWS/ECHO 等协商，能对接标准 Linux telnetd（xinetd + login）。实测登录后 `hostname` / `uname -m` 正常返回。
 - 扫描全程免管理员权限，只做只读探测（ARP / ICMP / TCP connect / HTTP HEAD）。
 
-相关接口：`GET /api/net/interfaces`、`POST /api/net/scan {"cidr":"192.168.1.0/24"}`、`WS /ws/net/terminal/{ip}?port=23`。
+相关接口：`GET /api/net/interfaces`（返回 `ip/prefix/cidr/mac/up/virtual/supported`）、`POST /api/net/scan {"cidr":"192.168.1.0/24"}`、`WS /ws/net/terminal/{ip}?port=23`。
+
+## 终端实现与性能
+
+**终端链路**：xterm.js（浏览器渲染 + 隐藏 textarea 捕获键盘）→ `term.onData` → WebSocket 文本帧 → 后端 `_relay_telnet` → `TelnetSession`（真实 TCP + IAC 协商 / 子协商）→ 单板 telnetd / 标准 login。回显由远端 telnetd 负责（xterm 不做本地回显，因此口令输入时服务端关掉 echo 即天然隐藏）；`TelnetCodec` 负责剥离/应答 IAC，`FitAddon` 随面板尺寸自适应列数。
+
+**做过的性能取舍**：
+
+| 位置 | 原来的问题 | 优化 |
+|---|---|---|
+| 网卡枚举 | 每次起 PowerShell 子进程（约 1 秒），受编码/环境差异影响容易漏网卡 | 直接调 IP Helper API（ctypes），约 20 ms，完整列出所有网卡 |
+| 默认扫描范围 | 按网卡掩码扫，遇到 `/20`、`/16` 会生成上千地址、整页卡住 | 只允许 192.168.0.0/16，默认 /24，最大 /22；前后端双重校验 |
+| 扫描并发 | ICMP 192 线程 + 禁 ping 补探 8 端口 × 256 并发 + 逐台探测 | ICMP 256 线程一批打满、补探收敛为 4 端口 × 512 并发 / 150 ms 超时、完整端口探测只对在线主机做；`/24` 约 1.5–1.9 s |
+| 单板模拟器回显 | 每个字符一次 `write + drain`（逐字符系统调用） | 输出先写内存缓冲，整块输入处理完统一 flush |
+| 终端输出 WS | 每个输出小块一帧文本 | 后端把队列里已到达的块合并为一帧再发 |
+| 终端输入 | 每个按键一帧 WS + 后端逐帧 drain | 前端 8 ms 内合并按键（回车/粘贴立即发送），后端小包只写不 drain、缓冲积压才等待 |
+| 终端重排 | 每次 ResizeObserver 直接 fit | `requestAnimationFrame` 合并，一帧最多 fit 一次 |
+
+实测（回环）：连续输入 600 字符的回显约 **1 ms** 返回；`/24` 扫描 1.5–1.9 s。
 
 ## 目录结构
 
