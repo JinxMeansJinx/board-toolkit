@@ -69,7 +69,8 @@ def _seed_fs(board: Board) -> dict[str, bytes]:
 
 
 class BoardSimulator:
-    def __init__(self, boards: list[Board], bus: EventBus, tftp) -> None:
+    def __init__(self, boards: list[Board], bus: EventBus, tftp, demo_mode: bool = True) -> None:
+        self.demo_mode = demo_mode
         self.boards = {b.id: b for b in boards}
         self.order = [b.id for b in boards]
         self.bus = bus
@@ -87,6 +88,8 @@ class BoardSimulator:
 
     # ---------- 生命周期 ----------
     async def start(self) -> None:
+        if not self.demo_mode:
+            return
         for bid in self.order:
             if self.boards[bid].status != "recovery":
                 await self.start_telnet(bid)
@@ -111,15 +114,50 @@ class BoardSimulator:
             b.status, b.firmware, b.message = status, firmware, message
         self._flash_buf.clear()
         self.tftp_addr_map.clear()
+        if self.demo_mode:
+            for bid in self.order:
+                b = self.boards[bid]
+                if b.status != "recovery":
+                    await self.start_telnet(bid)
+
+    def add_board(self, board: Board) -> None:
+        """运行时登记一块真机单板（来自配置或扫 IP 结果）。"""
+        if board.id in self.boards:
+            raise ValueError(f"单板 id 已存在: {board.id}")
+        self.boards[board.id] = board
+        self.order.append(board.id)
+        self.initial[board.id] = (board.status, board.firmware, board.message)
+        self.runtimes[board.id] = {"fs": _seed_fs(board), "server": None, "writers": set(), "up": False}
+        self._up_events[board.id] = asyncio.Event()
+        if board.status != "recovery":
+            self._up_events[board.id].set()
+
+    def remove_board(self, board_id: str) -> None:
+        """移除运行时登记的真机单板（演示内置板不可移除）。"""
+        b = self.boards.get(board_id)
+        if b is None or b.source != "real":
+            raise ValueError("只能移除运行时登记的真机单板")
+        self.boards.pop(board_id, None)
+        self.order.remove(board_id)
+        self.runtimes.pop(board_id, None)
+        self.initial.pop(board_id, None)
+        self._up_events.pop(board_id, None)
+        self.tftp_addr_map = {k: v for k, v in self.tftp_addr_map.items() if v != board_id}
+
+    def resolve_real_tftp_board(self, addr: tuple[str, int]) -> str | None:
+        """真机模式：按 TFTP 客户端源 IP 关联到已登记单板。"""
         for bid in self.order:
             b = self.boards[bid]
-            if b.status != "recovery":
-                await self.start_telnet(bid)
+            if b.source == "real" and b.ip == addr[0]:
+                return bid
+        return None
 
     def snapshot_payload(self) -> dict:
         return {"boards": [self.boards[bid].public() for bid in self.order]}
 
     async def start_telnet(self, board_id: str) -> None:
+        if not self.demo_mode:
+            return
         rt = self.runtimes[board_id]
         b = self.boards[board_id]
         if rt.get("server") is not None:
@@ -137,6 +175,8 @@ class BoardSimulator:
                          text=f"单板 Telnet 服务已监听 {config.SIM_HOST}:{b.telnet_port}")
 
     async def stop_telnet(self, board_id: str) -> None:
+        if not self.demo_mode:
+            return
         rt = self.runtimes[board_id]
         self._up_events[board_id].clear()
         rt["up"] = False
@@ -157,6 +197,17 @@ class BoardSimulator:
                 pass
 
     def is_telnet_up(self, board_id: str) -> bool:
+        if not self.demo_mode:
+            # 真机：轻量同步 TCP 探测（workflow 里用异步版本避免阻塞事件循环）
+            b = self.boards.get(board_id)
+            if b is None:
+                return False
+            try:
+                s = socket.create_connection((b.ip, b.telnet_port), timeout=0.3)
+                s.close()
+                return True
+            except OSError:
+                return False
         rt = self.runtimes.get(board_id)
         return bool(rt and rt.get("server") is not None and rt["up"])
 

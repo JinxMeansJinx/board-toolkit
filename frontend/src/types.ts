@@ -1,7 +1,8 @@
 /** 前端共享类型：与 backend/app/models.py、main.py、netscan.py 的返回结构保持一致。 */
 
 export type TabKey = "terminal" | "flow" | "transfer" | "logs";
-export type ViewKey = "demo" | "netscan" | "history";
+export type ViewKey = "demo" | "netscan" | "history" | "pcap";
+export type RunMode = "demo" | "real";
 export type TermStatus = "idle" | "connecting" | "connected" | "closed";
 
 export interface RunRecord {
@@ -56,6 +57,9 @@ export interface Board {
   ping_ms: number;
   /** 仅演示环境返回：界面用来提示手工输入时的期望值 */
   twofa_hint: string;
+  /** demo 虚拟单板 / real 扫描登记的真机 */
+  source?: RunMode;
+  preset?: string;
 }
 
 export type FlowStepKey = "flash" | "login" | "tftp" | "verify";
@@ -127,6 +131,16 @@ export interface WsEvent {
   ts?: number;
 }
 
+export interface PresetInfo {
+  name: string;
+  description: string;
+}
+
+export interface FlashInfo {
+  mode?: string;
+  instruction?: string;
+}
+
 export interface SnapshotPayload {
   boards?: Board[];
   flows?: Record<string, BoardFlow>;
@@ -134,6 +148,9 @@ export interface SnapshotPayload {
   firmware?: FirmwareInfo[];
   pc_ip?: string;
   sim?: SimInfo;
+  mode?: RunMode;
+  presets?: PresetInfo[];
+  flash?: FlashInfo;
 }
 
 /* ---------------- 真实扫 IP ---------------- */
@@ -176,4 +193,54 @@ export interface NetScanResult {
   methods: string;
   ports: number[];
   scanned_at: number;
+}
+
+/* ---------------- 抓包分析 ---------------- */
+export interface SeqCandidate {
+  offset: number;
+  width: number;
+  endian: string;
+  first: number;
+  last: number;
+  step: number;
+  confidence: string;
+}
+
+export interface PcapFlow {
+  index: number;
+  dst_mac: string;
+  dst_ip: string;
+  dst_port: number;
+  ethertype: string;
+  l4: string;
+  l2_kind: string;
+  l3_kind: string;
+  vlan: number | null;
+  packets: number;
+  payload_bytes: number;
+  payload_min: number;
+  payload_max: number;
+  duration_ms: number;
+  gap_median_ms: number;
+  gap_min_ms: number;
+  gap_max_ms: number;
+  common_prefix_hex: string;
+  first_payload_hex: string;
+  first_payload_dump: string;
+  seq_candidates: SeqCandidate[];
+}
+
+export interface PcapReport {
+  ok?: boolean;
+  file: string;
+  frames: number;
+  flow_count: number;
+  l2_kinds: Record<string, number>;
+  l3_kinds: Record<string, number>;
+  protocols: Record<string, number>;
+  ethertypes: Record<string, number>;
+  flows: PcapFlow[];
+  markdown: string;
+  token: string;
+  error?: string;
 }

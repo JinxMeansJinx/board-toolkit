@@ -97,12 +97,15 @@ PLAYBOOK = """# Board Toolkit 操作手册（给 AI 的 playbook）
 A. 探索局域网：`scan_network()` → 找到 23 端口开放的主机 → `telnet_open(ip)` → expect `login:` → `telnet_login(session_id, "nas-watcher")` → 执行只读命令 → `telnet_close`。
 B. 修复虚拟单板：`list_boards()` → 选 `status=recovery` 的板子 → `run_board_flow(board_id)` → 确认 `status=done` 且 steps 全部 done/skipped。
 C. 手工体验单板：`board_telnet_open(board_id)` → 按"三"的登录链 → `tftp -g ...` → `md5sum ...` → `exit` → `telnet_close`。
+D. 分析内部冲包协议（拿到合法抓包后）：`analyze_pcap(path)` 读字段表与序号候选 → `replay_pcap(token, iface_ip=...)` 验证响应 → 把结论落到 flasher。
+E. 真机模式：先把 `scan_network` 发现的主机用 `add_board_from_scan` 登记（选 preset/2FA）→ `run_board_flow`；若冲包为人工步骤，流程会停在等待确认，外部冲包完成后调 `confirm_manual_flash(board_id)` 放行。
 """
 
 INSTRUCTIONS = (
-    "你通过 board-toolkit MCP 操作一套单板维护工作台（真实局域网扫描 + 真实 Telnet 会话 + 虚拟单板一键恢复流程）。"
-    "先调用 toolkit_status 或 list_boards 了解环境；真实设备用 scan_network 发现，再 telnet_open / telnet_expect / telnet_send 交互；"
-    "虚拟单板优先用 run_board_flow 一键执行。不确定流程时读取资源 board-toolkit://playbook。"
+    "你通过 board-toolkit MCP 操作一套单板维护工作台（真实局域网扫描 + 真实 Telnet 会话 + 单板一键恢复流程 + 抓包分析）。"
+    "先调用 toolkit_status 或 list_boards 了解环境（mode=demo/real）；真实设备用 scan_network 发现，再 telnet_open / telnet_expect / telnet_send 交互，"
+    "或用 add_board_from_scan 登记后跑 run_board_flow；虚拟单板优先用 run_board_flow / run_batch_flows。"
+    "拿到冲包抓包时用 analyze_pcap 提取协议字段，必要时 replay_pcap 验证。不确定流程时读取资源 board-toolkit://playbook。"
     "绝不把密码写进回复或日志；真实设备上不要执行破坏性命令。"
 )
 
@@ -183,6 +186,32 @@ def _put_raw_sync(path: str, data: bytes, timeout: float = 120.0) -> tuple[dict 
 
 async def _put_raw(path: str, data: bytes, timeout: float = 120.0) -> tuple[dict | None, dict | None]:
     return await asyncio.to_thread(_put_raw_sync, path, data, timeout)
+
+
+def _post_raw_sync(path: str, data: bytes, headers: dict | None = None,
+                   timeout: float = 120.0) -> tuple[dict | None, dict | None]:
+    h = {"Content-Type": "application/octet-stream", "Accept": "application/json"}
+    if headers:
+        h.update(headers)
+    req = urllib.request.Request(f"{BASE_URL}{path}", data=data, headers=h, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace")), None
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        detail: Any = raw[:300]
+        try:
+            detail = json.loads(raw).get("detail", detail)
+        except Exception:
+            pass
+        return None, {"ok": False, "error": f"HTTP {exc.code}: {detail}"}
+    except Exception as exc:  # noqa: BLE001
+        return None, {"ok": False, "error": f"请求后端失败: {exc}"}
+
+
+async def _post_raw(path: str, data: bytes, headers: dict | None = None,
+                    timeout: float = 120.0) -> tuple[dict | None, dict | None]:
+    return await asyncio.to_thread(_post_raw_sync, path, data, headers, timeout)
 
 
 # --------------------------------------------------------------------------- #
@@ -410,6 +439,63 @@ async def upload_firmware(path: str) -> dict:
     if not data or len(data) > 64 * 1024 * 1024:
         return {"ok": False, "error": "文件为空或超过 64 MB"}
     return await _put_raw("/api/firmware/" + urllib.parse.quote(src.name), data)
+
+
+@mcp.tool(description=(
+    "分析内部组播冲包工具的 Wireshark 抓包（.pcap / .pcapng，≤25MB）：提取目的 MAC/IP/端口、"
+    "二层/三层封装、payload 公共头、分片序号候选、发送间隔，并给出字段表（Markdown）与回放 token。"
+    "抓包应包含「启动 → 板子重新上电 → 响应 → 停止」完整时序，最好另抓成功/失败/空发各一份。"
+))
+async def analyze_pcap(path: str) -> dict:
+    src = Path(path).expanduser()
+    if not src.is_file():
+        return {"ok": False, "error": f"文件不存在: {src}"}
+    data = src.read_bytes()
+    if len(data) > 25 * 1024 * 1024:
+        return {"ok": False, "error": "抓包文件超过 25 MB"}
+    return await _post_raw("/api/flash/analyze-pcap?name=" + urllib.parse.quote(src.name), data)
+
+
+@mcp.tool(description=(
+    "把已分析抓包中的某条 UDP 流原样回放（三层组播/单播，无需 Npcap），用于验证协议字段与板子响应。"
+    "token 来自 analyze_pcap；iface_ip 是连接单板的本机网卡 IP；rounds 1~20；二层原始帧请使用 Wireshark/Npcap。"
+))
+async def replay_pcap(token: str, flow_index: int = 0, iface_ip: str = "",
+                      target_ip: str = "", target_port: int = 0,
+                      rounds: int = 1, gap_ms: float = 0.0) -> dict:
+    if not iface_ip:
+        ifs, err = await _get("/api/net/interfaces")
+        if err:
+            return err
+        pick = next((x for x in ifs.get("interfaces", []) if x.get("supported") and not x.get("virtual")), None)
+        if not pick:
+            return {"ok": False, "error": "未找到 192.168 网卡，请显式传入 iface_ip"}
+        iface_ip = pick["ip"]
+    return await _post("/api/flash/replay", {
+        "token": token, "flow_index": flow_index, "iface_ip": iface_ip,
+        "target_ip": target_ip, "target_port": target_port,
+        "rounds": rounds, "gap_ms": gap_ms,
+    })
+
+
+@mcp.tool(description="把真实扫 IP 发现的一台主机登记为工作台单板（真机模式）；返回新单板信息。")
+async def add_board_from_scan(ip: str, mac: str = "", sn: str = "", name: str = "",
+                              model: str = "", preset: str = "dopra_wap",
+                              twofa: str = "none", twofa_value: str = "") -> dict:
+    return await _post("/api/boards/from-scan", {
+        "ip": ip, "mac": mac, "sn": sn, "name": name, "model": model,
+        "preset": preset, "twofa": twofa, "twofa_value": twofa_value,
+    })
+
+
+@mcp.tool(description="移除由 add_board_from_scan 登记的真机单板（内置演示单板不可删除）。")
+async def remove_board(board_id: str) -> dict:
+    return await _delete(f"/api/boards/{board_id}")
+
+
+@mcp.tool(description="真机模式人工组播冲包完成后放行等待中的一键流程（board_id 为单板 id）。")
+async def confirm_manual_flash(board_id: str) -> dict:
+    return await _post(f"/api/boards/{board_id}/confirm-flash", {})
 
 
 @mcp.tool(description="重置演示环境：停止所有流程/会话，单板恢复初始状态（光猫 G3 回到待组播冲包）。")

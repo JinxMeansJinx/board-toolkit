@@ -1,6 +1,8 @@
 """板卡模型。Demo 用虚拟单板；真机上这些字段来自扫描/型号库。"""
 from dataclasses import asdict, dataclass, field
 
+from . import config
+
 
 @dataclass
 class Board:
@@ -18,17 +20,25 @@ class Board:
     status: str = "ready"        # ready | recovery | flashing | login | uploading | verifying | done | error
     message: str = ""
     ping_ms: float = 0.0
+    source: str = "demo"         # demo | real
+    preset: str = "dopra_wap"    # 登录预设名（见 presets.py）
+    username: str = "root"
+    password: str = "admin"
 
     def public(self) -> dict:
         d = asdict(self)
         d.pop("custom_code", None)
-        # 仅演示环境：把期望的二次验证值暴露给界面，方便手工在终端里输入
-        if self.twofa == "sn":
-            d["twofa_hint"] = self.sn
-        elif self.twofa == "mac":
-            d["twofa_hint"] = self.mac
-        elif self.twofa == "code":
-            d["twofa_hint"] = self.custom_code
+        d.pop("password", None)
+        # 仅演示环境：把期望的二次验证值暴露给界面，方便手工在终端里输入；真机模式绝不泄露
+        if config.SHOW_2FA_HINTS:
+            if self.twofa == "sn":
+                d["twofa_hint"] = self.sn
+            elif self.twofa == "mac":
+                d["twofa_hint"] = self.mac
+            elif self.twofa == "code":
+                d["twofa_hint"] = self.custom_code
+            else:
+                d["twofa_hint"] = ""
         else:
             d["twofa_hint"] = ""
         return d

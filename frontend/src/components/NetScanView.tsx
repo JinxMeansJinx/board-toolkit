@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import TerminalView, { type TerminalHandle } from "./TerminalView";
-import type { NetInterface, NetScanResult, PortInfo, TermStatus } from "../types";
+import type { NetHost, NetInterface, NetScanResult, PortInfo, PresetInfo, TermStatus } from "../types";
 
 const TERM_STATUS: Record<string, string> = {
   connecting: "连接中…",
@@ -100,6 +100,12 @@ export default function NetScanView() {
   const [termKey, setTermKey] = useState(0);
   const [helperIp, setHelperIp] = useState("");
   const [notice, setNotice] = useState("");
+  const [globalNotice, setGlobalNotice] = useState("");
+  const [presets, setPresets] = useState<PresetInfo[]>([]);
+  const [registerIp, setRegisterIp] = useState("");
+  const [regForm, setRegForm] = useState({
+    name: "", model: "", preset: "dopra_wap", twofa: "none", twofa_value: "",
+  });
   const autoScannedRef = useRef(false);
   const termRef = useRef<TerminalHandle | null>(null);
 
@@ -169,6 +175,13 @@ export default function NetScanView() {
   };
 
   useEffect(() => {
+    fetch("/api/state")
+      .then((r) => r.json())
+      .then((j: { presets?: PresetInfo[] }) => setPresets(j.presets || []))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
     let alive = true;
     fetch("/api/net/interfaces")
       .then((r) => r.json())
@@ -216,6 +229,28 @@ export default function NetScanView() {
     setTerm({ ip, port });
     setTermKey((k) => k + 1);
     setTermStatus("connecting");
+  };
+
+  const submitRegister = async (host: NetHost) => {
+    setError("");
+    try {
+      const r = await fetch("/api/boards/from-scan", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          ip: host.ip, mac: host.mac, vendor: host.vendor,
+          name: regForm.name || host.ip, model: regForm.model || "unknown",
+          preset: regForm.preset, twofa: regForm.twofa, twofa_value: regForm.twofa_value,
+        }),
+      });
+      const j = (await r.json()) as { detail?: string; board?: { name: string } };
+      if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`);
+      setRegisterIp("");
+      setGlobalNotice(`已加入工作台：${j.board?.name || host.ip}（切回「单板维护」可一键执行）`);
+      window.setTimeout(() => setGlobalNotice(""), 4000);
+    } catch (e: unknown) {
+      setError(`加入工作台失败：${e instanceof Error ? e.message : String(e)}`);
+    }
   };
 
   const hosts = result?.hosts || [];
@@ -347,6 +382,7 @@ export default function NetScanView() {
           </div>
         )}
         {error && <div className="banner error">{error}</div>}
+        {globalNotice && <div className="helper-ok">{globalNotice}</div>}
 
         <div className="host-list">
           {!result && !scanning && <div className="empty">点击「开始扫描」发现网段内的设备</div>}
@@ -393,8 +429,8 @@ export default function NetScanView() {
                         )}
                         {h.open_ports.length > 5 && <span className="more-ports">+{h.open_ports.length - 5}</span>}
                       </div>
-                      <div className="host-actions">
-                        {hasTelnet ? (
+                      <div className="host-actions" style={{ gap: 6 }}>
+                        {hasTelnet && (
                           <button
                             className="btn sm primary"
                             onClick={(e) => {
@@ -404,9 +440,19 @@ export default function NetScanView() {
                           >
                             Telnet 连接
                           </button>
-                        ) : (
-                          <span className="host-noaction">{hasSsh ? "SSH" : ""}</span>
                         )}
+                        <button
+                          className="btn sm"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setExpanded(h.ip);
+                            setRegisterIp(registerIp === h.ip ? "" : h.ip);
+                            setRegForm((f) => ({ ...f, name: h.role.includes("NAS") ? "" : h.ip }));
+                          }}
+                        >
+                          加入工作台
+                        </button>
+                        {!hasTelnet && <span className="host-noaction">{hasSsh ? "SSH" : ""}</span>}
                       </div>
                     </div>
                     {isOpen && (
@@ -446,6 +492,38 @@ export default function NetScanView() {
                             )}
                           </div>
                         </div>
+                        {registerIp === h.ip && (
+                          <div className="net-helper" style={{ marginTop: 10 }}>
+                            <div className="helper-row">
+                              <span className="helper-label">登记为工作台单板</span>
+                              <input className="input helper-input" placeholder="名称" value={regForm.name} onChange={(e) => setRegForm({ ...regForm, name: e.target.value })} />
+                              <input className="input helper-input" placeholder="型号" value={regForm.model} onChange={(e) => setRegForm({ ...regForm, model: e.target.value })} />
+                              <span className="helper-label">登录预设</span>
+                              <select className="input helper-input" style={{ width: 140 }} value={regForm.preset} onChange={(e) => setRegForm({ ...regForm, preset: e.target.value })}>
+                                {(presets.length ? presets : [{ name: "dopra_wap", description: "光猫 WAP 登录链" }, { name: "linux_telnet", description: "标准 Linux" }, { name: "raw_shell", description: "裸 shell" }]).map((p) => (
+                                  <option key={p.name} value={p.name}>{p.name}</option>
+                                ))}
+                              </select>
+                              <span className="helper-label">二次验证</span>
+                              <select className="input helper-input" style={{ width: 92 }} value={regForm.twofa} onChange={(e) => setRegForm({ ...regForm, twofa: e.target.value })}>
+                                <option value="none">无</option>
+                                <option value="sn">SN</option>
+                                <option value="mac">MAC</option>
+                                <option value="code">自定义口令</option>
+                              </select>
+                              {regForm.twofa === "code" && (
+                                <input className="input helper-input" placeholder="口令" value={regForm.twofa_value} onChange={(e) => setRegForm({ ...regForm, twofa_value: e.target.value })} />
+                              )}
+                              <button className="btn sm primary" onClick={() => submitRegister(h)}>确认登记</button>
+                              <button className="btn sm" onClick={() => setRegisterIp("")}>取消</button>
+                              {notice && <span className="helper-ok">{notice}</span>}
+                            </div>
+                            <div className="helper-hint">
+                              登记后即可在「单板维护」视图选中它，执行一键流程（自动登录/TFTP/校验）并写入运行台账；
+                              默认账号 root/admin，如需自定义可在 config/real.json 中配置。
+                            </div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </div>

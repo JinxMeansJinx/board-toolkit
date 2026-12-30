@@ -2,9 +2,12 @@ import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
 import TerminalView, { type TerminalHandle } from "./components/TerminalView";
 import NetScanView from "./components/NetScanView";
 import HistoryView from "./components/HistoryView";
+import PcapView from "./components/PcapView";
 import type {
   Board,
   BoardFlow,
+  FlashInfo,
+  RunMode,
   BoardStatus,
   FirmwareInfo,
   FlashProgress,
@@ -208,6 +211,9 @@ export default function App() {
   const [view, setView] = useState<ViewKey>("demo");
   const [historyVersion, setHistoryVersion] = useState(0);
   const [uploading, setUploading] = useState(false);
+  const [mode, setMode] = useState<RunMode>("demo");
+  const [flashInfo, setFlashInfo] = useState<FlashInfo>({});
+  const [manualWait, setManualWait] = useState<Record<string, string>>({});
 
   const firstInitRef = useRef(false);
   const scanningRef = useRef(false);
@@ -221,6 +227,8 @@ export default function App() {
     setBoards(list);
     setFlows(p.flows || {});
     setMeta({ tftp: p.tftp || {}, firmware: p.firmware || [], pc_ip: p.pc_ip || "", sim: p.sim || {} });
+    if (p.mode) setMode(p.mode);
+    if (p.flash) setFlashInfo(p.flash);
     setFlashProg({});
     setTftpProg({});
     setSelectedId((prev) => (prev && list.some((b) => b.id === prev) ? prev : list[0]?.id || null));
@@ -267,7 +275,20 @@ export default function App() {
           applySnapshot((ev.payload || {}) as SnapshotPayload);
         } else if (ev.type === "board.updated") {
           const board = (ev.payload as { board: Board }).board;
-          setBoards((prev) => prev.map((b) => (b.id === board.id ? board : b)));
+          setBoards((prev) => prev.some((b) => b.id === board.id)
+            ? prev.map((b) => (b.id === board.id ? board : b))
+            : [...prev, board]);
+          if (board.status !== "flashing") {
+            setManualWait((prev) => {
+              if (!(board.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[board.id];
+              return next;
+            });
+          }
+        } else if (ev.type === "flash.manual_wait") {
+          const data = ev.payload as { board_id: string; instruction?: string };
+          setManualWait((prev) => ({ ...prev, [data.board_id]: data.instruction || flashInfo.instruction || "请用外部冲包工具完成后继续" }));
         } else if (ev.type === "flow.updated") {
           const data = ev.payload as { board_id: string; flow: BoardFlow };
           setFlows((prev) => ({ ...prev, [data.board_id]: data.flow }));
@@ -398,6 +419,17 @@ export default function App() {
     }
   }
 
+  async function confirmFlash(boardId: string) {
+    try {
+      const r = await fetch(`/api/boards/${boardId}/confirm-flash`, { method: "POST" });
+      const j = (await r.json()) as { detail?: string };
+      if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`);
+      setToast("已放行：正在继续 Telnet 登录与 TFTP 流程");
+    } catch (e: unknown) {
+      setToast(`确认失败: ${errMsg(e)}`);
+    }
+  }
+
   async function uploadFirmware(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = ""; // 允许重复上传同名文件
@@ -472,12 +504,12 @@ export default function App() {
           <div className="brand-mark">BT</div>
           <div>
             <div className="brand-title">Board Toolkit</div>
-            <div className="brand-sub">光猫 / FTTR 单板维护台 · DEMO</div>
+            <div className="brand-sub">光猫 / FTTR 单板维护台{mode === "real" ? " · 真机模式" : " · DEMO"}</div>
           </div>
         </div>
         <nav className="view-switch">
           <button className={`vs-btn ${view === "demo" ? "active" : ""}`} onClick={() => setView("demo")}>
-            单板维护（演示）
+            {mode === "real" ? "单板工作台" : "单板维护（演示）"}
           </button>
           <button className={`vs-btn ${view === "netscan" ? "active" : ""}`} onClick={() => setView("netscan")}>
             真实扫 IP（本机网段）
@@ -485,9 +517,14 @@ export default function App() {
           <button className={`vs-btn ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}>
             运行记录
           </button>
+          <button className={`vs-btn ${view === "pcap" ? "active" : ""}`} onClick={() => setView("pcap")}>
+            抓包分析
+          </button>
         </nav>
         <div className="top-pills">
-          <span className="pill amber">演示模式 · 虚拟单板</span>
+          <span className={`pill ${mode === "real" ? "green" : "amber"}`}>
+            {mode === "real" ? "真机模式 · 直连单板" : "演示模式 · 虚拟单板"}
+          </span>
           <span className="pill">TFTP :{meta.tftp.port ?? "—"}</span>
           <span className="pill">PC IP {meta.pc_ip || "—"}</span>
           <span className={`pill ${wsOk ? "green" : "red"}`}>
@@ -501,6 +538,8 @@ export default function App() {
         <NetScanView />
       ) : view === "history" ? (
         <HistoryView refreshKey={historyVersion} />
+      ) : view === "pcap" ? (
+        <PcapView />
       ) : (
       <main className="layout">
         <section className="panel board-panel">
@@ -582,6 +621,17 @@ export default function App() {
                   <span className="chip">{TWOFA_META[selected.twofa]}</span>
                 </div>
               </div>
+
+              {manualWait[selected.id] && (
+                <div className="banner warn manual-flash-banner">
+                  <div>
+                    <b>等待人工组播冲包</b>：{manualWait[selected.id]}
+                  </div>
+                  <button className="btn sm primary" onClick={() => confirmFlash(selected.id)}>
+                    已冲包，继续
+                  </button>
+                </div>
+              )}
 
               <div className="tabs">
                 {TABS.map(([key, label]) => (

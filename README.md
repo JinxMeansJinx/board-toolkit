@@ -17,9 +17,13 @@ py -3 -m venv .venv
 cd frontend && npm install && npm run build && cd ..
 # 单独类型检查：cd frontend && npm run typecheck
 
-# 3) 启动（自动打开 http://127.0.0.1:8765/）
+# 3) 启动（默认 demo 模式，自动打开 http://127.0.0.1:8765/）
 .venv/Scripts/python.exe start.py
 # 或双击 start.bat / 加 --no-browser 不自动开浏览器
+
+# 真机模式（读取 config/real.json，直连真实单板）
+.venv/Scripts/python.exe start.py --mode real --no-browser
+# 可选：--config <path> 指定配置、--port <n> 指定端口
 ```
 
 ## 建议的演示剧本（3 分钟）
@@ -47,6 +51,30 @@ cd frontend && npm install && npm run build && cd ..
 - **真实网络终端同样支持**快捷命令与日志导出；另提供「板子从 PC 拉固件」的辅助 IP 建议（默认所选网卡网段末位 `.100`）与 `netsh interface ipv4 add/delete address` 命令一键复制，方便在管理员终端给网卡加同网段地址而不覆盖原 IP。
 
 相关接口：`POST /api/run-batch`、`GET /api/history?limit=50&board_id=`、`GET /api/history/export.csv`、`PUT /api/firmware/{name}`。
+
+## 真机模式（配置驱动，不改流程代码）
+
+默认 `--mode demo` 是完全虚拟的演示环境；到公司接真板时用 **`start.py --mode real`** 启动，配置层替换即可：
+
+1. **单板清单**：把 `config/real.example.json` 复制为 `config/real.json`（已 gitignore），填单板 `id/name/model/ip/mac/sn/telnet_port/twofa/twofa_value/preset`；也可以在页面上「真实扫 IP → 加入工作台」动态登记（`POST /api/boards/from-scan`），登记后可一键执行、写台账，随时 `DELETE /api/boards/{id}` 移除。
+2. **登录预设（`preset`）**：`backend/app/presets.py` 内置 `dopra_wap`（Login/Password → SN/MAC/自定义二次验证 → `WAP>` → `su` → `SU_WAP>` → `shell` → `Dopra Linux #`）、`linux_telnet`（标准 telnetd）、`raw_shell`（裸提示符）；把 `config/presets.example.json` 复制为 `config/presets.json` 可按新型号增改「等什么正则 → 发什么」步骤与 `tftp_cmd`、`md5_cmd`、`local_path`，无需改 Python 代码。
+3. **凭据不进界面/模型**：真机模式 `twofa_hint` 与 `password` 不会出现在 `/api/state`；登录账号/口令从本地配置读取。
+4. **人工冲包确认**：真实内部组播协议未抓包前，`flash.mode` 默认 `manual`——单板 Telnet 不可达时流程会停在「等待人工组播冲包」，用原工具冲开后点页面上的「已冲包，继续」（`POST /api/boards/{id}/confirm-flash`）或让 AI 调 `confirm_manual_flash`，随后自动续跑登录 → TFTP → MD5 → 台账。
+5. **TFTP 关联**：真机模式按客户端源 IP 把 RRQ 关联到对应单板，进度条与日志准确归属；`pc_ip` 与 `tftp.port` 在 `config/real.json` 中配置，配合前面「给网卡加同网段辅助 IP」的命令使用。
+6. **台账隔离**：真机模式写 `backend/data/board_toolkit_real.db`，不与演示台账混在一起（均 gitignore）。
+
+## 抓包分析与协议回放（为替换内部冲包协议做准备）
+
+顶部「抓包分析」视图或 MCP `analyze_pcap(path)` 可分析内部组播冲包工具的 Wireshark 抓包（`.pcap`/`.pcapng`，≤25 MB，纯标准库解析，不依赖 Scapy/Npcap，抓包内容不落盘）：
+
+- 自动按目的 MAC / IP:端口 / 封装聚合流，按「组播/广播 > 非标准 UDP > 包数」排出候选冲包流；
+- 提取二层/三层类型、payload 公共头、首包 hex dump、**分片序号候选**（2/4 字节大/小端、偏移、步长与置信度）、发送间隔中位数；
+- 生成 Markdown 字段报告（可在页面展开或由 AI 直接读）；
+- 对三层 IPv4/UDP 流支持 `replay_pcap` / 页面「回放流 #N」原样重放 payload（设置出口网卡 IP、目标、轮数、间隔）用于对照单板响应；若是二层原始帧，会明确提示改用 Wireshark + Npcap。
+
+**推荐抓包方式**：成功一次、失败一次、不接板子空发一次，以及「启动 → 板子重新上电 → 响应 → 停止」的完整时序；分析结论确认后只需替换 `backend/app/flasher.py`，状态机、界面、台账与 MCP 均无需改动。
+
+相关接口：`POST /api/flash/analyze-pcap`、`POST /api/flash/replay`、`GET /api/flash/replay/status`、`POST /api/flash/replay/stop`。
 
 ## 真实扫 IP（仅 192.168.* 网段）
 
@@ -96,21 +124,31 @@ backend/
     flasher.py         组播冲包接口 Flasher + 演示占位实现（BFL1 分片 + CRC32）
     workflow.py        一键流程状态机：冲包 → 登录 → TFTP → MD5（结束后写运行记录）
     history.py         SQLite 运行台账：查询、统计、CSV 导出
+    presets.py         机型登录预设（内置 WAP / Linux / 裸 shell + JSON 扩展）
+    real_config.py     真机模式配置加载与扫 IP 结果登记
+    pcap_analyze.py    纯标准库 .pcap/.pcapng 解析、字段报告、三层 UDP 回放
     main.py            FastAPI：REST + /ws/events + /ws/terminal/{id} + /ws/net/terminal/{ip} + /api/telnet/sessions + 静态托管
+config/
+  real.example.json    真机模式配置模板（复制为 real.json 使用，已 gitignore）
+  presets.example.json 自定义登录预设模板（复制为 presets.json 使用）
   firmware/            演示固件 bin（两个）
   tests/
-    smoke.py           一键流程端到端测试
-    terminal_smoke.py  交互终端端到端测试
+    smoke.py            一键流程端到端测试
+    terminal_smoke.py   交互终端端到端测试
+    batch_smoke.py      固件上传 + 多板并发 + 运行记录/CSV
+    pcap_smoke.py       pcap 字段提取 + 三层 UDP 回放
+    real_mode_smoke.py  真机模式端到端（以 demo 的虚拟板作为真实 TCP 对端）
 mcp_server/
-  server.py            MCP 服务器（stdio，19 工具 + 2 资源 + 2 提示词）
+  server.py            MCP 服务器（stdio，24 工具 + 2 资源 + 2 提示词）
   test_client.py      MCP 客户端端到端冒烟（虚拟单板；设置 BOARD_TOOLKIT_TEST_NAS=1 时加测真实 NAS）
   profiles.example.json / profiles.local.json(本地，gitignore)   telnet_login 凭据档案
 frontend/              React 18 + Vite + TypeScript(strict) + @xterm/xterm
   src/types.ts         前端共享类型（与后端模型/接口对齐）
-  src/App.tsx          单板维护视图（板卡列表、批量执行、固件上传、流程、传输、日志）
-  src/components/NetScanView.tsx   真实扫 IP 视图（多网卡、扫描结果、辅助 IP、Telnet 终端）
+  src/App.tsx          单板维护视图（板卡列表、批量执行、固件上传、人工冲包确认、流程、传输、日志）
+  src/components/NetScanView.tsx   真实扫 IP 视图（多网卡、扫描结果、辅助 IP、登记单板、Telnet 终端）
   src/components/TerminalView.tsx  xterm.js 终端封装（WS、输入合并、rAF fit、快捷插入/导出）
   src/components/HistoryView.tsx   运行记录台账（统计、筛选列表、CSV 导出）
+  src/components/PcapView.tsx      抓包分析视图（流表、字段线索、UDP 回放）
 start.py / start.bat   一键启动
 ```
 
@@ -134,12 +172,13 @@ AI 客户端 ──stdio──> mcp_server/server.py ──HTTP──> Board Too
 2. **Playbook 资源** `board-toolkit://playbook`：完整操作手册（登录链 `root/admin → 二次验证 → WAP> → su → SU_WAP> → shell → Dopra Linux #`、`tftp -g` 命令、expect 用法与"命令回显陷阱"、冲包仅限 Telnet 不可达、真实/演示边界、安全规则）。`board-toolkit://state` 提供实时状态快照。
 3. **工具描述 + 提示词**：每个 `@mcp.tool` 的 description 写明何时用、参数语义、返回值；`recover_board` / `explore_network` 两个 prompt 可直接作为任务模板。
 
-### 工具清单（19 个）
+### 工具清单（24 个）
 
 | 类别 | 工具 |
 |---|---|
 | 状态/发现 | `toolkit_status`、`list_local_interfaces`、`scan_network`、`list_boards`、`list_firmware`、`get_logs` |
 | 流程/固件/台账 | `run_board_flow`（阻塞到结束，返回 steps/日志）、`run_batch_flows`（多板并行）、`get_board_flow`、`upload_firmware`（从本地路径上传 .bin）、`get_run_history`（SQLite 运行记录与成功率）、`reset_demo` |
+| 真机与抓包 | `add_board_from_scan`、`remove_board`、`confirm_manual_flash`、`analyze_pcap`、`replay_pcap` |
 | Telnet 会话 | `telnet_open`（真实主机）、`board_telnet_open`（虚拟单板）、`telnet_expect`、`telnet_send`、`telnet_login`（用 profile，AI 看不到口令）、`telnet_close`、`list_telnet_sessions` |
 
 端到端逻辑：`telnet_open` / `board_telnet_open` → `telnet_expect`（正则，超时返回已收输出）→ `telnet_send` → 循环；`telnet_login(session_id, "<profile>")` 自动完成 `login → Password → shell 提示符`。
@@ -181,18 +220,18 @@ AI 客户端 ──stdio──> mcp_server/server.py ──HTTP──> Board Too
 .venv/Scripts/python.exe mcp_server/demo_walkthrough.py   # 真实现场演示（打印全过程，三个场景）
 ```
 
-用官方 MCP 客户端以 stdio 拉起服务器，实测通过：列出 19 个工具/2 个资源/2 个 prompt → `scan_network` 找到开放 23 端口的 NAS → `telnet_open(...)` → `telnet_login("nas-watcher")` → `hostname; uname -m` 返回主机名与 `aarch64` → `run_board_flow("board-3")` 四步全 done → `board_telnet_open("board-4")` 按 playbook 手工走完登录链、`tftp -g` 拉取、`md5sum` 校验通过 → `upload_firmware` / `run_batch_flows` / `get_run_history` 通过。
+用官方 MCP 客户端以 stdio 拉起服务器，实测通过：列出 24 个工具/2 个资源/2 个 prompt → `scan_network` 找到开放 23 端口的 NAS → `telnet_open(...)` → `telnet_login("nas-watcher")` → `hostname; uname -m` 返回主机名与 `aarch64` → `run_board_flow("board-3")` 四步全 done → `board_telnet_open("board-4")` 按 playbook 手工走完登录链、`tftp -g` 拉取、`md5sum` 校验通过 → `upload_firmware` / `run_batch_flows` / `get_run_history` / `add_board_from_scan` / `remove_board` / `analyze_pcap` 通过。
 
 ## 真实 vs 演示
 
 | 能力 | 演示实现 | 真机接入时要换什么 |
 |---|---|---|
-| 扫描 | 真实网段扫描（ICMP + TCP 补探 + SendARP + 端口/横幅）；另有 4 块虚拟单板演示 | 对扫描结果套用单板型号库 / OUI 规则即可识别光猫、FTTR 主从猫；本机网卡枚举已可用 |
-| Telnet | 真实 TCP + IAC 协商；login → 二次验证 → `WAP>` → `su` → `shell`；同时支持标准 Linux telnetd（xinetd + login 实测） | 换成真实板卡提示符 preset；二次验证类型按机型配置，无法自动时人工接管终端 |
-| 二次验证 | SN / MAC / 自定义口令 三种演示 | 按机型配置期望值来源；界面已有"自动填入 + 手工兜底"结构 |
-| TFTP | **真实 UDP 协议**，PC 做服务端，板子 `tftp -g` 拉取 | 工具自动把对应网卡设为静态 IP（`netsh`）并放行 UDP 69 防火墙 |
-| 组播冲包 | 占位协议（UDP 分片 BFL1 + CRC32） | 用 Wireshark 抓内部工具一次成功/失败/空发 + 上电时序 → 替换 `DemoMulticastFlasher` 的编码与传输，上层接口与流程不变 |
-| 前端 | React 18 + Vite + TypeScript + xterm.js，事件驱动 | 直接复用；接真机时把 `/ws/terminal` 后端换成真实 Telnet 连接即可 |
+| 扫描 | 真实网段扫描（ICMP + TCP 补探 + SendARP + 端口/横幅）；另有 4 块虚拟单板演示 | 已可直接用；对扫描结果套用单板型号库 / OUI 规则，并点「加入工作台」登记真机 |
+| Telnet | 真实 TCP + IAC 协商；按 `preset` 执行登录链；标准 Linux telnetd 实测通过 | 在 `config/presets.json` 按机型新增/调整 expect-send 步骤，无需改代码 |
+| 二次验证 | SN / MAC / 自定义口令 三种演示 | 真机模式由 `twofa` + `twofa_value` 或 `config/real.json` 配置，界面不展示期望值与口令 |
+| TFTP | **真实 UDP 协议**，PC 做服务端，板子 `tftp -g` 拉取；真机按源 IP 关联进度 | 配合「辅助 IP + `netsh` 命令复制」给网卡加同网段地址，并放行 UDP 69 防火墙 |
+| 组播冲包 | demo 为占位协议（BFL1 + CRC32）；真机默认 `manual`（外部冲包后确认继续） | 用「抓包分析」提取字段并回放验证 → 替换 `backend/app/flasher.py` 的实现，上层接口与流程不变 |
+| 前端 | React 18 + Vite + TypeScript + xterm.js，事件驱动，demo/real 共用 | 直接复用；真机模式自动隐藏演示提示与二次验证期望值 |
 
 ## 测试
 
@@ -201,6 +240,8 @@ cd backend
 ../.venv/Scripts/python.exe tests/smoke.py board-3 ONT-FTTR_V1.2.4.bin   # 冲包+MAC二次验证+TFTP+校验
 ../.venv/Scripts/python.exe tests/terminal_smoke.py board-4              # 交互终端手工登录 + tftp
 ../.venv/Scripts/python.exe tests/batch_smoke.py                         # 固件上传 + 4 板并发 + 运行历史/CSV
+../.venv/Scripts/python.exe tests/pcap_smoke.py                          # pcap 字段提取 + 三层 UDP 回放
+../.venv/Scripts/python.exe tests/real_mode_smoke.py                     # 真机模式（以 demo 虚拟板作 TCP 对端）
 ```
 
 > 冒烟测试需要后端已启动（`start.py --no-browser`）。运行全部板卡前可先 `POST /api/reset`。

@@ -1402,3 +1402,53 @@ code.hl {
 @media (max-width: 1080px) {
   .hist-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
+
+.manual-flash-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+/* ---------- pcap analysis view ---------- */
+.pcap-row { cursor: pointer; }
+.pcap-row:hover td { background: rgba(77, 163, 255, 0.06); }
+.pcap-row.active td { background: rgba(77, 163, 255, 0.12); }
+.pcap-detail {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-right: 4px;
+}
+.pcap-hex {
+  margin: 6px 0 0;
+  padding: 10px 12px;
+  background: #0a1017;
+  border: 1px solid #1b2735;
+  border-radius: 9px;
+  color: #a9c6e2;
+  font-size: 11px;
+  line-height: 1.55;
+  overflow-x: auto;
+  white-space: pre;
+  max-height: 220px;
+}
+.pcap-replay {
+  background: #0d141c;
+  border: 1px solid #1b2735;
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.pcap-md summary {
+  font-size: 11.5px;
+  color: #8fa3b8;
+  cursor: pointer;
+  padding: 4px 0;
+}

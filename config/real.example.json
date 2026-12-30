@@ -1,0 +1,27 @@
+{
+  "_comment": "复制为 config/real.json 并以 start.py --mode real 启动；口令字段建议留空并在启动时通过环境变量或本地文件注入，切勿提交真实凭据。",
+  "pc_ip": "192.168.1.100",
+  "tftp": { "port": 69 },
+  "default_username": "root",
+  "default_password": "admin",
+  "presets_file": "config/presets.json",
+  "flash": {
+    "mode": "manual",
+    "instruction": "请在内部组播冲包工具里选好 bin 并给单板重新上电，待 Telnet 23 可达后点「已冲包，继续」"
+  },
+  "boards": [
+    {
+      "id": "ont-a1",
+      "name": "光猫 A1",
+      "model": "ONT-A1",
+      "ip": "192.168.1.13",
+      "mac": "A0:1B:2C:00:01:13",
+      "sn": "ONT2026000001",
+      "vendor": "DEMO-COMM",
+      "preset": "dopra_wap",
+      "twofa": "mac",
+      "telnet_port": 23,
+      "telnet_down": false
+    }
+  ]
+}

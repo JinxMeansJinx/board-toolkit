@@ -1,0 +1,18 @@
+{
+  "_comment": "自定义登录预设；复制为 config/presets.json。同名键会覆盖内置 preset（dopra_wap / linux_telnet / raw_shell）。",
+  "dopra_wap_v2": {
+    "description": "某新型号：登陆后提示符为 WAP V2>，二次验证提示为 Auth Code:",
+    "steps": [
+      { "expect": "Login:\\s*", "send": "{username}", "timeout": 5 },
+      { "expect": "Password:\\s*", "send": "{password}", "timeout": 5 },
+      { "expect": "Auth Code:\\s*", "send": "{twofa}", "timeout": 5, "when": "twofa" },
+      { "expect": "WAP V2>\\s*", "send": "su", "timeout": 5 },
+      { "expect": "shell>\\s*", "send": "shell", "timeout": 5 },
+      { "expect": "[#$]\\s*$", "send": null, "timeout": 5 }
+    ],
+    "tftp_cmd": "tftp -g -l {local} -r {firmware} {pc_ip}",
+    "tftp_done": "(Transfer complete\\.|tftp: [^\\r\\n]+)",
+    "md5_cmd": "md5sum {local}",
+    "local_path": "/tmp/upgrade.bin"
+  }
+}

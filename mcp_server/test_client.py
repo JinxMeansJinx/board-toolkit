@@ -140,6 +140,31 @@ async def main() -> int:
             assert hist.get("ok") and hist["stats"]["total"] >= 4, hist
             print("  history stats:", hist["stats"])
 
+            # 扫描登记与移除（不污染演示单板）
+            added = await call("add_board_from_scan", {"ip": "192.168.1.99", "name": "临时登记板", "preset": "linux_telnet"})
+            assert added.get("ok"), added
+            removed = await call("remove_board", {"board_id": added["board"]["id"]})
+            assert removed.get("ok"), removed
+
+            # 抓包分析（构造一份最小组播 pcap）
+            import socket
+            import struct
+            dst_mac, src_mac = bytes.fromhex("01005E010203"), bytes.fromhex("A01B2C000111")
+            pcap = bytearray(struct.pack("<IHHiIII", 0xA1B2C3D4, 2, 4, 0, 0, 65535, 1))
+            for seq in range(6):
+                payload = b"BFLX" + struct.pack("!HH", seq, 6) + f"chunk-{seq}-".encode() * 2
+                udp = struct.pack("!HHHH", 5000, 9000, 8 + len(payload), 0) + payload
+                ip = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 20 + len(udp), seq, 0, 64, 17, 0,
+                                 socket.inet_aton("192.168.1.100"), socket.inet_aton("224.1.2.3"))
+                frame = dst_mac + src_mac + b"\x08\x00" + ip + udp
+                pcap += struct.pack("<IIII", 1700000000 + seq, seq * 10000, len(frame), len(frame)) + frame
+            pcap_path = Path(os.environ.get("TEMP", "/tmp")) / "bt-mcp-test.pcap"
+            pcap_path.write_bytes(bytes(pcap))
+            analyzed = await call("analyze_pcap", {"path": str(pcap_path)})
+            assert analyzed.get("ok") and analyzed["flows"][0]["dst_port"] == 9000, analyzed
+            assert analyzed["flows"][0]["seq_candidates"][0]["offset"] == 4
+            pcap_path.unlink(missing_ok=True)
+
             await call("reset_demo")
             print("MCP SMOKE OK")
             return 0

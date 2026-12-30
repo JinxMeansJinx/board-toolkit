@@ -55,3 +55,40 @@ class DemoMulticastFlasher:
         if not ok:
             raise TimeoutError("等待单板 Telnet 就绪超时")
         on_progress(100, "单板已响应", "Telnet 23 端口已就绪，可继续登录")
+
+
+class ManualFlasher:
+    """真机模式默认冲包策略：外部工具完成冲包后由人/AI 确认继续。
+
+    真实内部组播协议抓包后，可替换为 PcapReplayFlasher；本类让整条流程在拿到抓包
+    之前就能先在真机环境跑通（尤其适合先人工冲包、再自动登录/TFTP/校验/留痕）。
+    """
+
+    def __init__(self, bus, instruction: str = "") -> None:
+        self.bus = bus
+        self.instruction = instruction or "请用外部组播工具冲包，待 Telnet 恢复后点「已冲包，继续」"
+        self._events: dict[str, asyncio.Event] = {}
+
+    def confirm(self, board_id: str) -> bool:
+        ev = self._events.get(board_id)
+        if ev is None:
+            return False
+        ev.set()
+        return True
+
+    def waiting(self, board_id: str) -> bool:
+        return board_id in self._events
+
+    async def flash(self, board_id: str, filename: str,
+                    on_progress: Callable[[int, str, str], None]) -> None:
+        if self._events.get(board_id) is not None:
+            raise RuntimeError("该单板已在等待人工冲包确认")
+        ev = asyncio.Event()
+        self._events[board_id] = ev
+        on_progress(10, "等待人工组播冲包", self.instruction)
+        self.bus.publish("flash.manual_wait", board_id=board_id, instruction=self.instruction)
+        try:
+            await ev.wait()
+        finally:
+            self._events.pop(board_id, None)
+        on_progress(100, "人工冲包已确认", "继续 Telnet 登录与 TFTP 拉取")

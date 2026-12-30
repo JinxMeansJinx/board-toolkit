@@ -18,5 +18,9 @@ docs/demo/
 
 .DS_Store
 
-# 运行记录数据库（本地产物）
+# 运行记录数据库与临时抓包（本地产物）
 backend/data/
+
+# 真机模式本地配置（可能含账号/口令与内网设备信息）
+config/real.json
+config/presets.json

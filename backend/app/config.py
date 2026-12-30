@@ -1,13 +1,21 @@
 """全局配置。所有"演示硬件"的地址/端口都在这里，真机接入时只改这一层。"""
+import os
 from pathlib import Path
 
 BACKEND_DIR = Path(__file__).resolve().parent.parent
 PROJECT_DIR = BACKEND_DIR.parent
 FIRMWARE_DIR = BACKEND_DIR / "firmware"
+CONFIG_DIR = PROJECT_DIR / "config"
+
+# 运行模式：demo（虚拟单板，默认）| real（真机，由 config/real.json 驱动）
+MODE = "demo"
+SHOW_2FA_HINTS = True
+REAL_CONFIG_PATH = CONFIG_DIR / "real.json"
+PRESETS_CONFIG_PATH = CONFIG_DIR / "presets.json"
 
 # HTTP / WebSocket 服务
 API_HOST = "127.0.0.1"
-API_PORT = 8765
+API_PORT = int(os.environ.get("BOARD_TOOLKIT_PORT", "8765"))
 
 # 模拟单板：监听在 127.0.0.1，端口由系统动态分配（见 models.demo_boards 的 telnet_port=0）
 SIM_HOST = "127.0.0.1"
