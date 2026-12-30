@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
-import TerminalView from "./components/TerminalView";
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from "react";
+import TerminalView, { type TerminalHandle } from "./components/TerminalView";
 import NetScanView from "./components/NetScanView";
+import HistoryView from "./components/HistoryView";
 import type {
   Board,
   BoardFlow,
@@ -75,6 +76,16 @@ const TERM_STATUS: Record<string, string> = {
   closed: "已断开",
   idle: "未连接",
 };
+
+// 常用只读命令：点击插入终端输入行（不自动回车，用户确认后再执行）
+const QUICK_CMDS: { label: string; cmd: string }[] = [
+  { label: "内核版本", cmd: "cat /proc/version" },
+  { label: "板卡信息", cmd: "cat /mnt/jffs2/hw_boardinfo" },
+  { label: "版本文件", cmd: "cat /etc/version" },
+  { label: "jffs2 列表", cmd: "ls /mnt/jffs2" },
+  { label: "升级包 MD5", cmd: "md5sum /tmp/upgrade.bin" },
+  { label: "帮助", cmd: "help" },
+];
 
 function errMsg(e: unknown): string {
   return e instanceof Error ? e.message : String(e);
@@ -195,11 +206,15 @@ export default function App() {
   const [reconnectKey, setReconnectKey] = useState(0);
   const [termStatus, setTermStatus] = useState<TermStatus>("idle");
   const [view, setView] = useState<ViewKey>("demo");
+  const [historyVersion, setHistoryVersion] = useState(0);
+  const [uploading, setUploading] = useState(false);
 
   const firstInitRef = useRef(false);
   const scanningRef = useRef(false);
   const scanRef = useRef<(() => void) | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<TerminalHandle | null>(null);
+  const firmwareInputRef = useRef<HTMLInputElement | null>(null);
 
   const applySnapshot = (p: SnapshotPayload) => {
     const list = p.boards || [];
@@ -265,6 +280,12 @@ export default function App() {
         } else if (ev.type === "tftp.progress") {
           const tp = ev.payload as TftpProgress;
           if (tp.board_id) setTftpProg((prev) => ({ ...prev, [tp.board_id as string]: tp }));
+        } else if (ev.type === "firmware.updated") {
+          const fws = (ev.payload as { firmware?: FirmwareInfo[] }).firmware || [];
+          setMeta((prev) => ({ ...prev, firmware: fws }));
+          setFirmware((prev) => (prev && fws.some((f) => f.name === prev) ? prev : fws.length ? fws[fws.length - 1].name : ""));
+        } else if (ev.type === "history.updated") {
+          setHistoryVersion((v) => v + 1);
         }
       };
     };
@@ -353,6 +374,83 @@ export default function App() {
     }
   }
 
+  async function handleRunAll() {
+    if (!firmware) {
+      setToast("请先选择目标固件");
+      return;
+    }
+    try {
+      const r = await fetch("/api/run-batch", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ firmware }),
+      });
+      const j = (await r.json()) as {
+        detail?: string;
+        started?: string[];
+        skipped?: { board_id: string; reason: string }[];
+      };
+      if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`);
+      setTab("flow");
+      setToast(`已并发启动 ${j.started?.length ?? 0} 块单板${j.skipped?.length ? `（跳过 ${j.skipped.length} 块）` : ""}`);
+    } catch (e: unknown) {
+      setToast(`批量启动失败: ${errMsg(e)}`);
+    }
+  }
+
+  async function uploadFirmware(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = ""; // 允许重复上传同名文件
+    if (!file) return;
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,79}\.bin$/.test(file.name)) {
+      setToast("文件名只能包含字母/数字/._-，且以 .bin 结尾");
+      return;
+    }
+    if (file.size > 64 * 1024 * 1024) {
+      setToast("文件过大（最大 64 MB）");
+      return;
+    }
+    setUploading(true);
+    try {
+      const body = await file.arrayBuffer();
+      const r = await fetch(`/api/firmware/${encodeURIComponent(file.name)}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/octet-stream" },
+        body,
+      });
+      const j = (await r.json()) as { detail?: string; firmware?: FirmwareInfo[] };
+      if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`);
+      if (j.firmware) setMeta((prev) => ({ ...prev, firmware: j.firmware || prev.firmware }));
+      setFirmware(file.name);
+      setToast(`固件已上传: ${file.name}（${fmtSize(file.size)}）`);
+    } catch (err: unknown) {
+      setToast(`上传失败: ${errMsg(err)}`);
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  function exportTerminalLog() {
+    const text = termRef.current?.getText() || "";
+    if (!text.trim()) {
+      setToast("终端暂无内容");
+      return;
+    }
+    const info = selected ? `# Board ${selected.name} (${selected.model}) ${selected.ip} MAC ${selected.mac} SN ${selected.sn}` : "# Board";
+    const blob = new Blob([`${info}\n# Exported at ${new Date().toLocaleString()}\n\n${text}\n`], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `terminal-${selected?.model || "board"}-${Date.now()}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    setToast("已导出终端日志");
+  }
+
+  const anyActive = Object.values(flows).some((f) => f.active);
+
   const selected: Board | null = useMemo(
     () => boards.find((b) => b.id === selectedId) || boards[0] || null,
     [boards, selectedId],
@@ -384,6 +482,9 @@ export default function App() {
           <button className={`vs-btn ${view === "netscan" ? "active" : ""}`} onClick={() => setView("netscan")}>
             真实扫 IP（本机网段）
           </button>
+          <button className={`vs-btn ${view === "history" ? "active" : ""}`} onClick={() => setView("history")}>
+            运行记录
+          </button>
         </nav>
         <div className="top-pills">
           <span className="pill amber">演示模式 · 虚拟单板</span>
@@ -398,6 +499,8 @@ export default function App() {
 
       {view === "netscan" ? (
         <NetScanView />
+      ) : view === "history" ? (
+        <HistoryView refreshKey={historyVersion} />
       ) : (
       <main className="layout">
         <section className="panel board-panel">
@@ -431,6 +534,9 @@ export default function App() {
                 </option>
               ))}
             </select>
+            <button className="btn sm primary batch-btn" onClick={handleRunAll} disabled={anyActive || !firmware} title="对所有空闲单板并发执行一键流程">
+              {anyActive ? "执行中…" : "全部执行"}
+            </button>
           </div>
 
           <div className="board-list">
@@ -513,6 +619,17 @@ export default function App() {
                         </button>
                       </div>
                     </div>
+                    <div className="term-quick">
+                      <span className="quick-label">只读快捷命令（点击插入输入行，回车执行）</span>
+                      {QUICK_CMDS.map((q) => (
+                        <button key={q.label} className="quick-chip" title={q.cmd} onClick={() => termRef.current?.insert(q.cmd)}>
+                          {q.label}
+                        </button>
+                      ))}
+                      <button className="quick-chip export" onClick={exportTerminalLog}>
+                        导出日志
+                      </button>
+                    </div>
                     {telnetDown ? (
                       <div className="term-offline">
                         <div className="offline-title">该单板 Telnet 不可达</div>
@@ -527,6 +644,7 @@ export default function App() {
                       <div className="terminal-wrap">
                         <TerminalView
                           key={`${selected.id}-${reconnectKey}`}
+                          ref={termRef}
                           boardId={selected.id}
                           onStatus={setTermStatus}
                         />
@@ -704,7 +822,20 @@ export default function App() {
                       ))}
                     </div>
 
-                    <div className="sec-title">可服务固件</div>
+                    <div className="sec-row">
+                      <div className="sec-title">可服务固件</div>
+                      <label className={`btn xs upload-btn ${uploading ? "disabled" : ""}`}>
+                        {uploading ? "上传中…" : "上传固件"}
+                        <input
+                          ref={firmwareInputRef}
+                          type="file"
+                          accept=".bin"
+                          hidden
+                          onChange={uploadFirmware}
+                          disabled={uploading}
+                        />
+                      </label>
+                    </div>
                     <div className="fw-table">
                       {meta.firmware.map((f) => (
                         <div className="fw-item" key={f.name}>

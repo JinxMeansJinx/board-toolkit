@@ -34,7 +34,19 @@ cd frontend && npm install && npm run build && cd ..
    - `su` → `shell` → 进入 `WAP(Dopra Linux) #`；
    - 输入 `tftp -g -l /tmp/manual.bin -r ONT-FTTR_V1.2.3.bin 192.168.1.100` 看「传输」页签出现实时进度；
    - `md5sum /tmp/manual.bin` 核对；`cat /proc/version`、`ls`、`exit` 等均可试。
-4. 「重置演示」恢复初始状态（G3 回到待冲包）。
+4. 「重置演示」恢复初始状态（G3 回到待冲包）；运行记录会保留在 SQLite 里，不会因重置清空。
+
+## 批量执行、运行记录与终端效率
+
+针对实际工作台场景补的能力：
+
+- **多板并行**：固件下拉右侧「全部执行」对所有空闲单板并发跑一键流程（`POST /api/run-batch`），`recovery` 板自动先冲包；可重复点，已在运行的板自动跳过。实测 4 块板并行约 6 秒全部完成。
+- **持久化台账**（「运行记录」视图）：每次流程（含批量、失败、取消）都写进 `backend/data/board_toolkit.db`（已在 `.gitignore`），记录时间、板卡、型号、IP、MAC、SN、固件、结果、耗时与错误；顶部统计总次数/成功/失败/成功率，可一键导出带 BOM 的 CSV（Excel 直接打开不乱码）。可按 MAC / SN 追溯"这块板刷过哪些固件"。
+- **固件上传**：右侧「可服务固件」旁可上传本地 `.bin`（最大 64 MB，文件名白名单校验），上传后自动加入 TFTP 固件列表并计算 MD5。
+- **终端快捷命令 + 日志导出**：终端上方提供只读快捷命令（内核版本、板卡信息、版本文件、jffs2 列表、升级包 MD5 等），点击**插入输入行但不自动回车**，确认后再执行；「导出日志」把 xterm 缓冲连同板卡身份信息保存为 `.txt`。
+- **真实网络终端同样支持**快捷命令与日志导出；另提供「板子从 PC 拉固件」的辅助 IP 建议（默认所选网卡网段末位 `.100`）与 `netsh interface ipv4 add/delete address` 命令一键复制，方便在管理员终端给网卡加同网段地址而不覆盖原 IP。
+
+相关接口：`POST /api/run-batch`、`GET /api/history?limit=50&board_id=`、`GET /api/history/export.csv`、`PUT /api/firmware/{name}`。
 
 ## 真实扫 IP（仅 192.168.* 网段）
 
@@ -82,21 +94,23 @@ backend/
     board_sim.py       虚拟单板：Telnet 服务端（WAP→su→Dopra Linux、三种二次验证）+ TFTP 客户端
     tftp_server.py     真实 UDP TFTP 服务端（RRQ、OACK blksize/tsize、超时重传、进度事件）
     flasher.py         组播冲包接口 Flasher + 演示占位实现（BFL1 分片 + CRC32）
-    workflow.py        一键流程状态机：冲包 → 登录 → TFTP → MD5
+    workflow.py        一键流程状态机：冲包 → 登录 → TFTP → MD5（结束后写运行记录）
+    history.py         SQLite 运行台账：查询、统计、CSV 导出
     main.py            FastAPI：REST + /ws/events + /ws/terminal/{id} + /ws/net/terminal/{ip} + /api/telnet/sessions + 静态托管
   firmware/            演示固件 bin（两个）
   tests/
     smoke.py           一键流程端到端测试
     terminal_smoke.py  交互终端端到端测试
 mcp_server/
-  server.py            MCP 服务器（stdio，16 工具 + 2 资源 + 2 提示词）
+  server.py            MCP 服务器（stdio，19 工具 + 2 资源 + 2 提示词）
   test_client.py      MCP 客户端端到端冒烟（虚拟单板；设置 BOARD_TOOLKIT_TEST_NAS=1 时加测真实 NAS）
   profiles.example.json / profiles.local.json(本地，gitignore)   telnet_login 凭据档案
 frontend/              React 18 + Vite + TypeScript(strict) + @xterm/xterm
   src/types.ts         前端共享类型（与后端模型/接口对齐）
-  src/App.tsx          单板维护视图（板卡列表、流程、传输、日志）
-  src/components/NetScanView.tsx   真实扫 IP 视图（网卡选择、扫描结果、端口详情、Telnet 终端）
-  src/components/TerminalView.tsx  xterm.js 终端封装（WS、输入合并、rAF fit）
+  src/App.tsx          单板维护视图（板卡列表、批量执行、固件上传、流程、传输、日志）
+  src/components/NetScanView.tsx   真实扫 IP 视图（多网卡、扫描结果、辅助 IP、Telnet 终端）
+  src/components/TerminalView.tsx  xterm.js 终端封装（WS、输入合并、rAF fit、快捷插入/导出）
+  src/components/HistoryView.tsx   运行记录台账（统计、筛选列表、CSV 导出）
 start.py / start.bat   一键启动
 ```
 
@@ -120,12 +134,12 @@ AI 客户端 ──stdio──> mcp_server/server.py ──HTTP──> Board Too
 2. **Playbook 资源** `board-toolkit://playbook`：完整操作手册（登录链 `root/admin → 二次验证 → WAP> → su → SU_WAP> → shell → Dopra Linux #`、`tftp -g` 命令、expect 用法与"命令回显陷阱"、冲包仅限 Telnet 不可达、真实/演示边界、安全规则）。`board-toolkit://state` 提供实时状态快照。
 3. **工具描述 + 提示词**：每个 `@mcp.tool` 的 description 写明何时用、参数语义、返回值；`recover_board` / `explore_network` 两个 prompt 可直接作为任务模板。
 
-### 工具清单（16 个）
+### 工具清单（19 个）
 
 | 类别 | 工具 |
 |---|---|
 | 状态/发现 | `toolkit_status`、`list_local_interfaces`、`scan_network`、`list_boards`、`list_firmware`、`get_logs` |
-| 一键流程 | `run_board_flow`（阻塞到结束，返回 steps/日志）、`get_board_flow`、`reset_demo` |
+| 流程/固件/台账 | `run_board_flow`（阻塞到结束，返回 steps/日志）、`run_batch_flows`（多板并行）、`get_board_flow`、`upload_firmware`（从本地路径上传 .bin）、`get_run_history`（SQLite 运行记录与成功率）、`reset_demo` |
 | Telnet 会话 | `telnet_open`（真实主机）、`board_telnet_open`（虚拟单板）、`telnet_expect`、`telnet_send`、`telnet_login`（用 profile，AI 看不到口令）、`telnet_close`、`list_telnet_sessions` |
 
 端到端逻辑：`telnet_open` / `board_telnet_open` → `telnet_expect`（正则，超时返回已收输出）→ `telnet_send` → 循环；`telnet_login(session_id, "<profile>")` 自动完成 `login → Password → shell 提示符`。
@@ -167,7 +181,7 @@ AI 客户端 ──stdio──> mcp_server/server.py ──HTTP──> Board Too
 .venv/Scripts/python.exe mcp_server/demo_walkthrough.py   # 真实现场演示（打印全过程，三个场景）
 ```
 
-用官方 MCP 客户端以 stdio 拉起服务器，实测通过：列出 16 个工具/2 个资源/2 个 prompt → `scan_network` 找到开放 23 端口的 NAS → `telnet_open(...)` → `telnet_login("nas-watcher")` → `hostname; uname -m` 返回主机名与 `aarch64` → `run_board_flow("board-3")` 四步全 done → `board_telnet_open("board-4")` 按 playbook 手工走完登录链、`tftp -g` 拉取、`md5sum` 校验通过。
+用官方 MCP 客户端以 stdio 拉起服务器，实测通过：列出 19 个工具/2 个资源/2 个 prompt → `scan_network` 找到开放 23 端口的 NAS → `telnet_open(...)` → `telnet_login("nas-watcher")` → `hostname; uname -m` 返回主机名与 `aarch64` → `run_board_flow("board-3")` 四步全 done → `board_telnet_open("board-4")` 按 playbook 手工走完登录链、`tftp -g` 拉取、`md5sum` 校验通过 → `upload_firmware` / `run_batch_flows` / `get_run_history` 通过。
 
 ## 真实 vs 演示
 
@@ -186,6 +200,7 @@ AI 客户端 ──stdio──> mcp_server/server.py ──HTTP──> Board Too
 cd backend
 ../.venv/Scripts/python.exe tests/smoke.py board-3 ONT-FTTR_V1.2.4.bin   # 冲包+MAC二次验证+TFTP+校验
 ../.venv/Scripts/python.exe tests/terminal_smoke.py board-4              # 交互终端手工登录 + tftp
+../.venv/Scripts/python.exe tests/batch_smoke.py                         # 固件上传 + 4 板并发 + 运行历史/CSV
 ```
 
 > 冒烟测试需要后端已启动（`start.py --no-browser`）。运行全部板卡前可先 `POST /api/reset`。

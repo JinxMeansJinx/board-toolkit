@@ -17,3 +17,6 @@ docs/demo/
 *.miora
 
 .DS_Store
+
+# 运行记录数据库（本地产物）
+backend/data/

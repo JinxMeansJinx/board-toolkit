@@ -7,14 +7,15 @@ import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from . import config, netscan
 from .ai_telnet import AiTelnetSession
 from .board_sim import BoardSimulator
+from .history import HistoryStore
 from .bus import EventBus
 from .flasher import DemoMulticastFlasher
 from .models import demo_boards
@@ -26,13 +27,14 @@ DIST_DIR = config.PROJECT_DIR / "frontend" / "dist"
 
 
 class Ctx:
-    def __init__(self, bus, boards, tftp, sim, flasher, wf):
+    def __init__(self, bus, boards, tftp, sim, flasher, wf, history):
         self.bus = bus
         self.boards = boards
         self.tftp = tftp
         self.sim = sim
         self.flasher = flasher
         self.wf = wf
+        self.history = history
         self.ai_sessions: dict[str, AiTelnetSession] = {}
 
 
@@ -81,8 +83,9 @@ async def lifespan(app: FastAPI):
     await tftp.start()
     await sim.start()
     flasher = DemoMulticastFlasher(sim, config.FIRMWARE_DIR)
-    wf = WorkflowManager(sim, flasher, tftp, bus, config.FIRMWARE_DIR)
-    ctx = Ctx(bus, boards, tftp, sim, flasher, wf)
+    history = HistoryStore()
+    wf = WorkflowManager(sim, flasher, tftp, bus, config.FIRMWARE_DIR, history=history)
+    ctx = Ctx(bus, boards, tftp, sim, flasher, wf, history)
     app.state.ctx = ctx
     bus.publish("log", scope="system", board_id=None, level="info",
                 text=f"演示环境已启动：TFTP 监听 {config.TFTP_PREFERRED_PORT} 端口"
@@ -92,6 +95,7 @@ async def lifespan(app: FastAPI):
     await wf.cancel_all()
     await sim.stop()
     await tftp.stop()
+    history.close()
 
 
 app = FastAPI(title="Board Toolkit DEMO", lifespan=lifespan)
@@ -175,6 +179,84 @@ async def api_logs(limit: int = 50, scope: str | None = None, board_id: str | No
     c = ctx()
     items = c.bus.recent_logs(limit, scope or None, board_id or None)
     return {"ok": True, "logs": [{"ts": e["ts"], **e["payload"]} for e in items]}
+
+
+@app.get("/api/history")
+async def api_history(limit: int = 50, board_id: str | None = None):
+    c = ctx()
+    return {"ok": True, "runs": c.history.list(limit, board_id or None), "stats": c.history.stats()}
+
+
+@app.get("/api/history/export.csv")
+async def api_history_csv():
+    c = ctx()
+    csv_text = c.history.csv_text()
+    return Response(
+        content=csv_text.encode("utf-8"),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": 'attachment; filename="board-toolkit-history.csv"'},
+    )
+
+
+class BatchRunRequest(BaseModel):
+    board_ids: list[str] | None = None
+    firmware: str = ""
+
+
+@app.post("/api/run-batch")
+async def api_run_batch(req: BatchRunRequest):
+    """批量启动流程：不传 board_ids 则对所有空闲单板并发执行（多板并行）。"""
+    c = ctx()
+    firmware = req.firmware.strip()
+    if not firmware:
+        fws = list_firmware()
+        if not fws:
+            raise HTTPException(status_code=400, detail="没有可用固件，请先上传")
+        firmware = fws[-1]["name"]
+    if not (config.FIRMWARE_DIR / firmware).is_file():
+        raise HTTPException(status_code=400, detail=f"固件不存在: {firmware}")
+    target_ids = req.board_ids or [b.id for b in c.boards]
+    started: list[str] = []
+    skipped: list[dict] = []
+    for bid in target_ids:
+        if bid not in c.sim.boards:
+            skipped.append({"board_id": bid, "reason": "未知单板"})
+            continue
+        if c.wf.is_running(bid):
+            skipped.append({"board_id": bid, "reason": "已有流程在运行"})
+            continue
+        try:
+            c.wf.start(bid, firmware)
+            started.append(bid)
+        except Exception as exc:  # noqa: BLE001
+            skipped.append({"board_id": bid, "reason": str(exc)})
+    c.bus.publish("log", scope="flow", board_id=None, level="info",
+                  text=f"批量执行：固件 {firmware} · 启动 {len(started)} 块 · 跳过 {len(skipped)} 块")
+    return {"ok": True, "firmware": firmware, "started": started, "skipped": skipped}
+
+
+@app.put("/api/firmware/{name}")
+async def api_firmware_upload(name: str, request: Request):
+    """上传固件（原始二进制 body，最大 64 MB），落盘到 backend/firmware 并返回新列表。"""
+    c = ctx()
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,79}\.bin", name):
+        raise HTTPException(status_code=400, detail="文件名只能包含字母/数字/._-，且以 .bin 结尾")
+    data = await request.body()
+    if not data:
+        raise HTTPException(status_code=400, detail="空文件")
+    if len(data) > 64 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="文件过大（最大 64 MB）")
+    config.FIRMWARE_DIR.mkdir(parents=True, exist_ok=True)
+    target = config.FIRMWARE_DIR / name
+    tmp = target.with_suffix(".bin.uploading")
+    tmp.write_bytes(data)
+    tmp.replace(target)
+    md5 = hashlib.md5(data).hexdigest()
+    fws = list_firmware()
+    c.bus.publish("firmware.updated", firmware=fws)
+    c.bus.publish("log", scope="system", board_id=None, level="info",
+                  text=f"固件已上传: {name}（{len(data)} 字节 · MD5 {md5}）")
+    return {"ok": True, "name": name, "size": len(data), "md5": md5, "firmware": fws}
 
 
 class TelnetSessionOpenRequest(BaseModel):

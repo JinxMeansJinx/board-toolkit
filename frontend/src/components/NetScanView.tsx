@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import TerminalView from "./TerminalView";
+import TerminalView, { type TerminalHandle } from "./TerminalView";
 import type { NetInterface, NetScanResult, PortInfo, TermStatus } from "../types";
 
 const TERM_STATUS: Record<string, string> = {
@@ -42,6 +42,21 @@ function ifaceLabel(it: NetInterface): string {
   return `${it.name || it.desc || "网卡"} · ${it.ip}/${it.prefix}${tags.length ? `（${tags.join(" · ")}）` : ""}`;
 }
 
+/** 给所选网卡建议一个同网段的 PC 地址（末位 .100），供板子 tftp 拉固件时指向 */
+function defaultHelperIp(it: NetInterface): string {
+  const parts = it.ip.split(".");
+  if (parts.length !== 4) return "";
+  parts[3] = "100";
+  return parts.join(".");
+}
+
+const NET_QUICK: [string, string][] = [
+  ["主机名", "hostname"],
+  ["系统", "uname -a"],
+  ["用户", "id"],
+  ["地址", "ip -4 addr"],
+];
+
 function roleClass(role: string): string {
   if (!role) return "";
   if (role.includes("NAS")) return "nas";
@@ -83,7 +98,45 @@ export default function NetScanView() {
   const [term, setTerm] = useState<{ ip: string; port: number } | null>(null);
   const [termStatus, setTermStatus] = useState<TermStatus>("idle");
   const [termKey, setTermKey] = useState(0);
+  const [helperIp, setHelperIp] = useState("");
+  const [notice, setNotice] = useState("");
   const autoScannedRef = useRef(false);
+  const termRef = useRef<TerminalHandle | null>(null);
+
+  const notify = (msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice(""), 2200);
+  };
+
+  const copy = (text: string, msg: string) => {
+    try {
+      navigator.clipboard
+        ?.writeText(text)
+        .then(() => notify(msg))
+        .catch(() => {});
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const exportNetLog = () => {
+    const text = termRef.current?.getText() || "";
+    if (!text.trim()) {
+      notify("终端暂无内容");
+      return;
+    }
+    const blob = new Blob(
+      [`# Telnet ${term?.ip ?? ""}:${term?.port ?? 23}\n# Exported at ${new Date().toLocaleString()}\n\n${text}\n`],
+      { type: "text/plain;charset=utf-8" },
+    );
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `telnet-${term?.ip || "host"}-${Date.now()}.txt`;
+    a.click();
+    URL.revokeObjectURL(url);
+    notify("已导出终端日志");
+  };
 
   const doScan = async (targetCidr?: string) => {
     const raw = (targetCidr ?? cidr ?? "").trim();
@@ -153,6 +206,7 @@ export default function NetScanView() {
     setResult(null);
     setExpanded(null);
     setError("");
+    setHelperIp("");
     if (!it) return;
     setCidr(it.cidr || "");
     if (it.supported && it.cidr) doScan(it.cidr);
@@ -166,6 +220,7 @@ export default function NetScanView() {
 
   const hosts = result?.hosts || [];
   const selectedIface = interfaces.find((x) => x.ip === ifaceKey);
+  const helperTarget = helperIp || (selectedIface ? defaultHelperIp(selectedIface) : "");
 
   return (
     <div className="netscan-layout">
@@ -238,6 +293,47 @@ export default function NetScanView() {
             {selectedIface.virtual ? " · 虚拟网卡" : ""}
             {selectedIface.up === false ? " · 未连接" : ""}
             {" · 仅扫描 192.168.*，默认 /24（254 台）"}
+          </div>
+        )}
+        {selectedIface?.supported && (
+          <div className="net-helper">
+            <div className="helper-row">
+              <span className="helper-label">板子从 PC 拉固件：给所选网卡加一个同网段地址</span>
+              <input
+                className="input mono helper-input"
+                value={helperTarget}
+                onChange={(e) => setHelperIp(e.target.value)}
+                maxLength={15}
+                spellCheck={false}
+                aria-label="PC 辅助 IP"
+              />
+              <button
+                className="mini"
+                onClick={() =>
+                  copy(
+                    `netsh interface ipv4 add address name="${selectedIface.name}" address=${helperTarget} mask=255.255.255.0`,
+                    "已复制添加 IP 命令",
+                  )
+                }
+              >
+                复制添加命令
+              </button>
+              <button
+                className="mini"
+                onClick={() =>
+                  copy(
+                    `netsh interface ipv4 delete address name="${selectedIface.name}" address=${helperTarget}`,
+                    "已复制删除命令",
+                  )
+                }
+              >
+                复制删除命令
+              </button>
+              {notice && <span className="helper-ok">{notice}</span>}
+            </div>
+            <div className="helper-hint">
+              在管理员 CMD / PowerShell 中执行（不会覆盖原有地址，用完可删除）；板子里的 tftp 命令就填这个 IP。
+            </div>
           </div>
         )}
         {selectedIface && !selectedIface.supported && (
@@ -389,8 +485,25 @@ export default function NetScanView() {
               </button>
             </div>
           </div>
+          <div className="term-quick">
+            <span className="quick-label">只读快捷命令（点击插入输入行，回车执行）</span>
+            {NET_QUICK.map(([label, cmd]) => (
+              <button key={label} className="quick-chip" title={cmd} onClick={() => termRef.current?.insert(cmd)}>
+                {label}
+              </button>
+            ))}
+            <button className="quick-chip export" onClick={exportNetLog}>
+              导出日志
+            </button>
+            {notice && <span className="helper-ok">{notice}</span>}
+          </div>
           <div className="terminal-wrap netscan-terminal">
-            <TerminalView key={`${term.ip}-${term.port}-${termKey}`} wsPath={`/ws/net/terminal/${term.ip}?port=${term.port}`} onStatus={setTermStatus} />
+            <TerminalView
+              key={`${term.ip}-${term.port}-${termKey}`}
+              ref={termRef}
+              wsPath={`/ws/net/terminal/${term.ip}?port=${term.port}`}
+              onStatus={setTermStatus}
+            />
           </div>
         </section>
       )}

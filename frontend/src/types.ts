@@ -1,8 +1,31 @@
 /** 前端共享类型：与 backend/app/models.py、main.py、netscan.py 的返回结构保持一致。 */
 
 export type TabKey = "terminal" | "flow" | "transfer" | "logs";
-export type ViewKey = "demo" | "netscan";
+export type ViewKey = "demo" | "netscan" | "history";
 export type TermStatus = "idle" | "connecting" | "connected" | "closed";
+
+export interface RunRecord {
+  id: number;
+  board_id: string;
+  board_name: string;
+  model: string;
+  mac: string;
+  sn: string;
+  ip: string;
+  firmware: string;
+  status: string;
+  error: string;
+  started_at: number;
+  finished_at: number;
+  duration_ms: number;
+}
+
+export interface HistoryStats {
+  total: number;
+  success: number;
+  failed: number;
+  success_rate: number;
+}
 
 /* ---------------- 虚拟单板 / 流程 ---------------- */
 export type BoardStatus =

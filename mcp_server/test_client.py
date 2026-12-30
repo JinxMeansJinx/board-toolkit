@@ -124,6 +124,22 @@ async def main() -> int:
             print("  board md5:", md5.get("match"))
             await call("telnet_close", {"session_id": bs})
 
+            # 固件上传（覆盖同名演示固件，避免污染固件目录）
+            fw_src = ROOT / "backend" / "firmware" / "ONT-FTTR_V1.2.3.bin"
+            tmp_fw = Path(os.environ.get("TEMP", "/tmp")) / "ONT-FTTR_V1.2.3.bin"
+            tmp_fw.write_bytes(fw_src.read_bytes())
+            up = await call("upload_firmware", {"path": str(tmp_fw)})
+            assert up.get("ok") and up.get("size") == fw_src.stat().st_size, up
+            tmp_fw.unlink(missing_ok=True)
+
+            # 批量并发 + 运行历史
+            await call("reset_demo")
+            batch = await call("run_batch_flows", {})
+            assert batch.get("ok") and len(batch.get("results", [])) == 4, batch
+            hist = await call("get_run_history", {"limit": 10})
+            assert hist.get("ok") and hist["stats"]["total"] >= 4, hist
+            print("  history stats:", hist["stats"])
+
             await call("reset_demo")
             print("MCP SMOKE OK")
             return 0

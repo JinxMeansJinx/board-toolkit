@@ -1,6 +1,7 @@
 """一键流程：组播冲包（必要时）→ Telnet 登录 → TFTP 拉固件 → MD5 校验。"""
 import asyncio
 import hashlib
+import time
 from pathlib import Path
 
 from . import config
@@ -44,12 +45,13 @@ async def auto_login(session: TelnetSession, board: Board) -> None:
 
 class WorkflowManager:
     def __init__(self, sim: BoardSimulator, flasher: Flasher, tftp, bus: EventBus,
-                 firmware_dir: Path) -> None:
+                 firmware_dir: Path, history=None) -> None:
         self.sim = sim
         self.flasher = flasher
         self.tftp = tftp
         self.bus = bus
         self.firmware_dir = Path(firmware_dir)
+        self.history = history
         self.flows: dict[str, dict] = {bid: self._fresh_flow(bid) for bid in sim.order}
         self._tasks: dict[str, asyncio.Task] = {}
 
@@ -91,6 +93,9 @@ class WorkflowManager:
         board = sim.boards[board_id]
         fw_path = self.firmware_dir / firmware
         session: TelnetSession | None = None
+        started_at = time.time()
+        started_monotonic = time.monotonic()
+        outcome = "cancelled"
 
         def set_step(key: str, status: str) -> None:
             for s in flow["steps"]:
@@ -164,11 +169,14 @@ class WorkflowManager:
             log(f"MD5 校验通过: {got}")
             set_step("verify", "done")
             board.firmware = firmware
+            outcome = "success"
             set_board("done", "固件拉取并校验通过")
             log("一键流程执行成功")
         except asyncio.CancelledError:
+            outcome = "cancelled"
             raise
         except Exception as exc:  # noqa: BLE001
+            outcome = "failed"
             flow["error"] = str(exc)
             for s in flow["steps"]:
                 if s["status"] == "running":
@@ -177,6 +185,18 @@ class WorkflowManager:
             log(f"一键流程失败: {exc}", level="error")
         finally:
             flow["active"] = False
+            if self.history is not None:
+                try:
+                    rec = self.history.record(
+                        board_id=board.id, board_name=board.name, model=board.model,
+                        mac=board.mac, sn=board.sn, ip=board.ip, firmware=firmware,
+                        status=outcome, error=flow.get("error", ""),
+                        started_at=started_at, finished_at=time.time(),
+                    )
+                    rec["duration_ms"] = int((time.monotonic() - started_monotonic) * 1000)
+                    bus.publish("history.updated", run=rec)
+                except Exception as exc:  # noqa: BLE001
+                    log(f"写入运行记录失败: {exc}", level="warn")
             bus.publish("flow.updated", board_id=board_id, flow=flow)
             if session is not None:
                 await session.close()

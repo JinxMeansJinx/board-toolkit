@@ -82,6 +82,9 @@ PLAYBOOK = """# Board Toolkit 操作手册（给 AI 的 playbook）
 - 返回每步状态（steps）、最终 board 状态、错误与本次日志。`recovery` 状态的板子会自动先冲包。
 - 组播冲包在演示里是**占位协议**（BFL1 分片 + CRC32）；真实内部工具的协议未知，需要抓包确认后替换 flasher，AI 不应假设真实网络里可以直接冲包成功。
 - 流程中途查询用 `get_board_flow(board_id)`；重置演示环境用 `reset_demo()`。
+- 批量：`run_batch_flows()` 并发处理全部空闲单板（recovery 板自动先冲包，多板并行）；`run_batch_flows(board_ids="board-1,board-2")` 指定子集。
+- 运行记录：每次流程结束都会持久化到 SQLite（板卡/型号/MAC/SN/固件/结果/耗时/错误），用 `get_run_history()` 查询，支持按 `board_id` 过滤与统计成功率；网页「运行记录」页可导出 CSV。
+- 固件：`upload_firmware(path)` 把本地 .bin 上传到 TFTP 固件目录，再用 `list_firmware` 查看 MD5；`run_board_flow` / `run_batch_flows` 用 firmware 参数指定它。
 
 ## 五、边界与安全
 - 真实设备上只做用户要求的操作；不要擅自 `reboot`、擦写 flash、修改配置或断开他人会话。
@@ -155,6 +158,31 @@ async def _post(path: str, body: dict | None = None, timeout: float = 20.0) -> t
 
 async def _delete(path: str, timeout: float = 10.0) -> tuple[dict | None, dict | None]:
     return await _http("DELETE", path, None, timeout)
+
+
+def _put_raw_sync(path: str, data: bytes, timeout: float = 120.0) -> tuple[dict | None, dict | None]:
+    req = urllib.request.Request(
+        f"{BASE_URL}{path}", data=data,
+        headers={"Content-Type": "application/octet-stream", "Accept": "application/json"},
+        method="PUT",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8", "replace")), None
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", "replace")
+        detail: Any = raw[:300]
+        try:
+            detail = json.loads(raw).get("detail", detail)
+        except Exception:
+            pass
+        return None, {"ok": False, "error": f"HTTP {exc.code}: {detail}"}
+    except Exception as exc:  # noqa: BLE001
+        return None, {"ok": False, "error": f"请求后端失败: {exc}"}
+
+
+async def _put_raw(path: str, data: bytes, timeout: float = 120.0) -> tuple[dict | None, dict | None]:
+    return await asyncio.to_thread(_put_raw_sync, path, data, timeout)
 
 
 # --------------------------------------------------------------------------- #
@@ -308,6 +336,80 @@ async def get_board_flow(board_id: str) -> dict:
         return {"ok": False, "error": f"未知单板 {board_id}", "available": [x["id"] for x in st.get("boards", [])]}
     flow = (st.get("flows") or {}).get(board_id) or {}
     return {"ok": True, "board": b, "flow": flow}
+
+
+@mcp.tool(description=(
+    "批量并发执行一键流程：board_ids 留空表示对全部空闲单板并行执行（recovery 单板自动先组播冲包）；"
+    "也可传逗号分隔的单板 id。阻塞直到全部结束或超时，返回每块单板的最终状态、固件与步骤。"
+))
+async def run_batch_flows(board_ids: str = "", firmware: str = "", timeout_s: float = 90.0) -> dict:
+    ids = [x.strip() for x in board_ids.split(",") if x.strip()] or None
+    data, err = await _post("/api/run-batch", {"board_ids": ids, "firmware": firmware})
+    if err:
+        return err
+    started = data.get("started", [])
+    firmware_used = data.get("firmware")
+    if not started:
+        return {"ok": False, "error": "没有可执行的单板", "skipped": data.get("skipped", [])}
+    deadline = time.monotonic() + max(10.0, min(float(timeout_s), 240.0))
+    while True:
+        st, e2 = await _get("/api/state")
+        if e2:
+            return e2
+        flows = st.get("flows") or {}
+        boards = {b["id"]: b for b in st.get("boards", [])}
+        if all(not (flows.get(bid) or {}).get("active") for bid in started):
+            results = [
+                {
+                    "board_id": bid,
+                    "name": boards[bid]["name"],
+                    "status": boards[bid]["status"],
+                    "firmware": boards[bid].get("firmware"),
+                    "message": boards[bid].get("message"),
+                    "steps": [f"{s['key']}={s['status']}" for s in (flows.get(bid) or {}).get("steps", [])],
+                }
+                for bid in started if bid in boards
+            ]
+            return {
+                "ok": all(r["status"] == "done" for r in results),
+                "firmware": firmware_used,
+                "started": started,
+                "skipped": data.get("skipped", []),
+                "results": results,
+            }
+        if time.monotonic() >= deadline:
+            return {"ok": False, "error": f"等待批量流程超时（{timeout_s}s）", "started": started}
+        await asyncio.sleep(0.5)
+
+
+@mcp.tool(description=(
+    "读取持久化的运行历史（一键流程 / 批量的成功与失败记录）：时间、板卡、型号、MAC、SN、固件、结果、耗时、错误；"
+    "返回统计（总次数、成功、失败、成功率）。可按 board_id 过滤。"
+))
+async def get_run_history(limit: int = 20, board_id: str = "") -> dict:
+    params = {"limit": max(1, min(int(limit), 200))}
+    if board_id:
+        params["board_id"] = board_id
+    data, err = await _get("/api/history?" + urllib.parse.urlencode(params))
+    if err:
+        return err
+    return {"ok": True, "stats": data.get("stats", {}), "runs": data.get("runs", [])}
+
+
+@mcp.tool(description=(
+    "把本机一个 .bin 固件文件上传到工作台的 TFTP 固件目录，供批量/一键流程使用。"
+    "path 为本地绝对路径或相对路径，文件名沿用原文件名（只允许字母/数字/._-，最大 64 MB）；返回 size 与 md5。"
+))
+async def upload_firmware(path: str) -> dict:
+    src = Path(path).expanduser()
+    if not src.is_file():
+        return {"ok": False, "error": f"文件不存在: {src}"}
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,79}\.bin", src.name):
+        return {"ok": False, "error": "文件名只能包含字母/数字/._-，且以 .bin 结尾"}
+    data = src.read_bytes()
+    if not data or len(data) > 64 * 1024 * 1024:
+        return {"ok": False, "error": "文件为空或超过 64 MB"}
+    return await _put_raw("/api/firmware/" + urllib.parse.quote(src.name), data)
 
 
 @mcp.tool(description="重置演示环境：停止所有流程/会话，单板恢复初始状态（光猫 G3 回到待组播冲包）。")

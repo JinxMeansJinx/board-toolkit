@@ -1,8 +1,19 @@
-import { useEffect, useRef } from "react";
+import { forwardRef, useEffect, useImperativeHandle, useRef } from "react";
 import { Terminal } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import "@xterm/xterm/css/xterm.css";
 import type { TermStatus } from "../types";
+
+export interface TerminalHandle {
+  /** 插入文本但不回车（用于快捷命令：先显示在输入行，用户确认后回车执行） */
+  insert: (text: string) => void;
+  /** 发送一行/原始文本 */
+  send: (text: string, enter?: boolean) => void;
+  /** 导出终端全部缓冲文本 */
+  getText: () => string;
+  clear: () => void;
+  focus: () => void;
+}
 
 interface TerminalViewProps {
   /** 演示单板 id（拼 /ws/terminal/{boardId}） */
@@ -12,17 +23,56 @@ interface TerminalViewProps {
   onStatus?: (status: TermStatus) => void;
 }
 
-export default function TerminalView({ boardId, wsPath, onStatus }: TerminalViewProps) {
+const TerminalView = forwardRef<TerminalHandle, TerminalViewProps>(function TerminalView(
+  { boardId, wsPath, onStatus },
+  ref,
+) {
   const hostRef = useRef<HTMLDivElement | null>(null);
+  const termRef = useRef<Terminal | null>(null);
+  const wsRef = useRef<WebSocket | null>(null);
   const onStatusRef = useRef(onStatus);
   onStatusRef.current = onStatus;
   const path = wsPath || (boardId ? `/ws/terminal/${boardId}` : "");
+
+  useImperativeHandle(
+    ref,
+    () => ({
+      insert: (text: string) => {
+        const socket = wsRef.current;
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(text);
+          termRef.current?.focus();
+        }
+      },
+      send: (text: string, enter = true) => {
+        const socket = wsRef.current;
+        if (socket && socket.readyState === WebSocket.OPEN) {
+          socket.send(enter ? `${text}\r` : text);
+          termRef.current?.focus();
+        }
+      },
+      getText: () => {
+        const term = termRef.current;
+        if (!term) return "";
+        const buf = term.buffer.active;
+        const lines: string[] = [];
+        for (let i = 0; i < buf.length; i++) {
+          const line = buf.getLine(i);
+          if (line) lines.push(line.translateToString(true));
+        }
+        while (lines.length && lines[lines.length - 1].trim() === "") lines.pop();
+        return lines.join("\n");
+      },
+      clear: () => termRef.current?.clear(),
+      focus: () => termRef.current?.focus(),
+    }),
+    [],
+  );
 
   useEffect(() => {
     const host = hostRef.current;
     if (!host || !path) return undefined;
     let disposed = false;
-    let ws: WebSocket | null = null;
 
     const term = new Terminal({
       cursorBlink: true,
@@ -48,6 +98,7 @@ export default function TerminalView({ boardId, wsPath, onStatus }: TerminalView
         brightBlack: "#5a6b7d",
       },
     });
+    termRef.current = term;
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host);
@@ -69,7 +120,7 @@ export default function TerminalView({ boardId, wsPath, onStatus }: TerminalView
     onStatusRef.current?.("connecting");
     const proto = location.protocol === "https:" ? "wss" : "ws";
     const socket = new WebSocket(`${proto}://${location.host}${path}`);
-    ws = socket;
+    wsRef.current = socket;
     socket.onopen = () => {
       if (!disposed) onStatusRef.current?.("connected");
     };
@@ -113,13 +164,17 @@ export default function TerminalView({ boardId, wsPath, onStatus }: TerminalView
       dataDisp.dispose();
       ro.disconnect();
       try {
-        ws?.close();
+        socket.close();
       } catch {
         /* ignore */
       }
       term.dispose();
+      termRef.current = null;
+      wsRef.current = null;
     };
   }, [path]);
 
   return <div className="terminal-host" ref={hostRef} />;
-}
+});
+
+export default TerminalView;
