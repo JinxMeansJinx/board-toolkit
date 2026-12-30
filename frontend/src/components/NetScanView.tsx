@@ -1,33 +1,48 @@
 import { useEffect, useRef, useState } from "react";
-import TerminalView from "./TerminalView.jsx";
+import TerminalView from "./TerminalView";
+import type { NetInterface, NetScanResult, PortInfo, TermStatus } from "../types";
 
-const TERM_STATUS = { connecting: "连接中…", connected: "已连接", closed: "已断开", idle: "未连接" };
+const TERM_STATUS: Record<string, string> = {
+  connecting: "连接中…",
+  connected: "已连接",
+  closed: "已断开",
+  idle: "未连接",
+};
 
 const CIDR_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})(?:\/(\d{1,2}))?$/;
 
+interface CidrCheck {
+  cidr: string;
+  error: string;
+}
+
 // 前端校验：只允许 192.168.0.0/16，默认 /24，最大 /22（1024 地址）——与服务端规则一致
-function validateCidr(raw) {
+function validateCidr(raw: string): CidrCheck {
   const s = (raw || "").trim();
   const m = s.match(CIDR_RE);
-  if (!m) return { error: "格式应为 192.168.x.0/24（只支持 192.168.* 网段）" };
+  if (!m) return { cidr: "", error: "格式应为 192.168.x.0/24（只支持 192.168.* 网段）" };
   const oct = m.slice(1, 5).map(Number);
-  if (oct.some((x) => x > 255)) return { error: "IP 段数字应在 0~255" };
-  if (oct[0] !== 192 || oct[1] !== 168) return { error: "只支持 192.168.* 网段（192.168.0.0/16）" };
+  if (oct.some((x) => x > 255)) return { cidr: "", error: "IP 段数字应在 0~255" };
+  if (oct[0] !== 192 || oct[1] !== 168) {
+    return { cidr: "", error: "只支持 192.168.* 网段（192.168.0.0/16）" };
+  }
   const prefix = m[5] ? Number(m[5]) : 24;
-  if (prefix < 16 || prefix > 30) return { error: "前缀长度应在 /16 ~ /30" };
-  if (2 ** (32 - prefix) > 1024) return { error: "网段过大（最多 /22，约 1024 个地址），建议 /24" };
+  if (prefix < 16 || prefix > 30) return { cidr: "", error: "前缀长度应在 /16 ~ /30" };
+  if (2 ** (32 - prefix) > 1024) {
+    return { cidr: "", error: "网段过大（最多 /22，约 1024 个地址），建议 /24" };
+  }
   return { cidr: `${oct.join(".")}/${prefix}`, error: "" };
 }
 
-function ifaceLabel(it) {
-  const tags = [];
+function ifaceLabel(it: NetInterface): string {
+  const tags: string[] = [];
   if (it.virtual) tags.push("虚拟");
   if (!it.up) tags.push("未连接");
   if (!it.supported) tags.push("非 192.168");
   return `${it.name || it.desc || "网卡"} · ${it.ip}/${it.prefix}${tags.length ? `（${tags.join(" · ")}）` : ""}`;
 }
 
-function roleClass(role) {
+function roleClass(role: string): string {
   if (!role) return "";
   if (role.includes("NAS")) return "nas";
   if (role.includes("光猫") || role.includes("网关")) return "gateway";
@@ -35,12 +50,17 @@ function roleClass(role) {
   return "";
 }
 
-function PortChip({ p, onTelnet }) {
-  const clickable = p.port === 23 && onTelnet;
+interface PortChipProps {
+  p: PortInfo;
+  onTelnet?: (() => void) | null;
+}
+
+function PortChip({ p, onTelnet }: PortChipProps) {
+  const clickable = p.port === 23 && !!onTelnet;
   const cls = `port-chip ${clickable ? "clickable" : ""} ${p.port === 23 ? "telnet" : p.port === 22 ? "ssh" : ""}`;
   if (clickable) {
     return (
-      <button className={cls} title={p.banner || p.service} onClick={() => onTelnet()}>
+      <button className={cls} title={p.banner || p.service} onClick={() => onTelnet?.()}>
         {p.port} {p.service}
       </button>
     );
@@ -53,19 +73,19 @@ function PortChip({ p, onTelnet }) {
 }
 
 export default function NetScanView() {
-  const [interfaces, setInterfaces] = useState([]);
+  const [interfaces, setInterfaces] = useState<NetInterface[]>([]);
   const [ifaceKey, setIfaceKey] = useState("");
   const [cidr, setCidr] = useState("");
   const [scanning, setScanning] = useState(false);
-  const [result, setResult] = useState(null);
+  const [result, setResult] = useState<NetScanResult | null>(null);
   const [error, setError] = useState("");
-  const [expanded, setExpanded] = useState(null);
-  const [term, setTerm] = useState(null); // { ip, port }
-  const [termStatus, setTermStatus] = useState("idle");
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [term, setTerm] = useState<{ ip: string; port: number } | null>(null);
+  const [termStatus, setTermStatus] = useState<TermStatus>("idle");
   const [termKey, setTermKey] = useState(0);
   const autoScannedRef = useRef(false);
 
-  const doScan = async (targetCidr) => {
+  const doScan = async (targetCidr?: string) => {
     const raw = (targetCidr ?? cidr ?? "").trim();
     const v = validateCidr(raw);
     if (v.error) {
@@ -83,12 +103,13 @@ export default function NetScanView() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ cidr: c }),
       });
-      const j = await r.json();
+      const j = (await r.json()) as Partial<NetScanResult> & { detail?: string };
       if (!r.ok) throw new Error(j.detail || `HTTP ${r.status}`);
-      setResult(j);
+      setResult(j as NetScanResult);
       setTerm(null);
-    } catch (e) {
-      setError(`扫描失败：${e.message || e}`);
+    } catch (e: unknown) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(`扫描失败：${msg}`);
     } finally {
       setScanning(false);
     }
@@ -98,7 +119,7 @@ export default function NetScanView() {
     let alive = true;
     fetch("/api/net/interfaces")
       .then((r) => r.json())
-      .then((j) => {
+      .then((j: { interfaces?: NetInterface[] }) => {
         if (!alive) return;
         const list = j.interfaces || [];
         setInterfaces(list);
@@ -116,14 +137,17 @@ export default function NetScanView() {
           }
         }
       })
-      .catch((e) => setError(`获取本机网卡失败：${e.message || e}`));
+      .catch((e: unknown) => {
+        const msg = e instanceof Error ? e.message : String(e);
+        setError(`获取本机网卡失败：${msg}`);
+      });
     return () => {
       alive = false;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const onPickIface = (ip) => {
+  const onPickIface = (ip: string) => {
     setIfaceKey(ip);
     const it = interfaces.find((x) => x.ip === ip);
     setResult(null);
@@ -134,7 +158,7 @@ export default function NetScanView() {
     if (it.supported && it.cidr) doScan(it.cidr);
   };
 
-  const openTelnet = (ip, port = 23) => {
+  const openTelnet = (ip: string, port = 23) => {
     setTerm({ ip, port });
     setTermKey((k) => k + 1);
     setTermStatus("connecting");

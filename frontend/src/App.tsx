@@ -1,8 +1,29 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import TerminalView from "./components/TerminalView.jsx";
-import NetScanView from "./components/NetScanView.jsx";
+import TerminalView from "./components/TerminalView";
+import NetScanView from "./components/NetScanView";
+import type {
+  Board,
+  BoardFlow,
+  BoardStatus,
+  FirmwareInfo,
+  FlashProgress,
+  FlowStep,
+  FlowStepKey,
+  FlowStepStatus,
+  LogPayload,
+  SimInfo,
+  SnapshotPayload,
+  TabKey,
+  TermStatus,
+  TftpInfo,
+  TftpProgress,
+  TwoFaKind,
+  UiLog,
+  ViewKey,
+  WsEvent,
+} from "./types";
 
-const STATUS_META = {
+const STATUS_META: Record<BoardStatus, { label: string; cls: string }> = {
   ready: { label: "Telnet 可连", cls: "badge green" },
   recovery: { label: "待组播冲包", cls: "badge amber" },
   flashing: { label: "组播冲包中", cls: "badge blue pulse" },
@@ -13,42 +34,85 @@ const STATUS_META = {
   error: { label: "失败", cls: "badge red" },
 };
 
-const TWOFA_META = { none: "无二次验证", sn: "SN 验证", mac: "MAC 验证", code: "自定义口令" };
-const BUSY = new Set(["flashing", "login", "uploading", "verifying"]);
-const STEP_DEFS = [
+const TWOFA_META: Record<TwoFaKind, string> = {
+  none: "无二次验证",
+  sn: "SN 验证",
+  mac: "MAC 验证",
+  code: "自定义口令",
+};
+const BUSY: ReadonlySet<BoardStatus> = new Set<BoardStatus>(["flashing", "login", "uploading", "verifying"]);
+const STEP_DEFS: { key: FlowStepKey; label: string; sub: string }[] = [
   { key: "flash", label: "组播冲包", sub: "Telnet 不可达时，通过组播通道把单板冲开" },
   { key: "login", label: "Telnet 登录", sub: "root / admin → 二次验证 → WAP> → su → shell" },
   { key: "tftp", label: "TFTP 拉取固件", sub: "单板从 PC 拉取固件（PC 为服务端）" },
   { key: "verify", label: "MD5 校验", sub: "在单板上执行 md5sum 与本地固件比对" },
 ];
-const STEP_TEXT = { pending: "待执行", running: "进行中", done: "完成", skipped: "已跳过", failed: "失败" };
-const STEP_ICON = { done: "✓", skipped: "–", running: "●", failed: "✕", pending: "" };
-const SCOPE_LABEL = { scan: "扫描", tftp: "TFTP", flow: "流程", sim: "单板", system: "系统" };
-const TERM_STATUS = { connecting: "连接中…", connected: "已连接", closed: "已断开", idle: "未连接" };
+const STEP_TEXT: Record<FlowStepStatus, string> = {
+  pending: "待执行",
+  running: "进行中",
+  done: "完成",
+  skipped: "已跳过",
+  failed: "失败",
+};
+const STEP_ICON: Record<FlowStepStatus, string> = { done: "✓", skipped: "–", running: "●", failed: "✕", pending: "" };
+const SCOPE_LABEL: Record<string, string> = {
+  scan: "扫描",
+  tftp: "TFTP",
+  flow: "流程",
+  sim: "单板",
+  system: "系统",
+  ai: "AI",
+};
+const TABS: [TabKey, string][] = [
+  ["terminal", "终端"],
+  ["flow", "流程"],
+  ["transfer", "传输"],
+  ["logs", "日志"],
+];
+const TERM_STATUS: Record<string, string> = {
+  connecting: "连接中…",
+  connected: "已连接",
+  closed: "已断开",
+  idle: "未连接",
+};
 
-function fmtSize(n) {
+function errMsg(e: unknown): string {
+  return e instanceof Error ? e.message : String(e);
+}
+
+function fmtSize(n: number | null | undefined): string {
   if (n == null) return "—";
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / 1024 / 1024).toFixed(2)} MB`;
 }
 
-function fmtTime(sec) {
+function fmtTime(sec?: number): string {
   const d = new Date((sec || Date.now() / 1000) * 1000);
   return d.toTimeString().slice(0, 8);
 }
 
-function wsUrl(path) {
+function wsUrl(path: string): string {
   const proto = location.protocol === "https:" ? "wss" : "ws";
   return `${proto}://${location.host}${path}`;
 }
 
-function BoardCard({ board, selected, onSelect, onRun, busy, flash, tftp }) {
+interface BoardCardProps {
+  board: Board;
+  selected: boolean;
+  onSelect: () => void;
+  onRun: (id: string) => void;
+  busy: boolean;
+  flash?: FlashProgress;
+  tftp?: TftpProgress;
+}
+
+function BoardCard({ board, selected, onSelect, onRun, busy, flash, tftp }: BoardCardProps) {
   const meta = STATUS_META[board.status] || STATUS_META.ready;
   const isBusy = BUSY.has(board.status) || busy;
-  const flashing = board.status === "flashing" && flash;
-  const uploading = board.status === "uploading" && tftp && !tftp.done;
-  const pct = flashing ? flash.percent : uploading ? tftp.percent : null;
+  const flashing = board.status === "flashing" && !!flash;
+  const uploading = board.status === "uploading" && !!tftp && !tftp.done;
+  const pct = flashing && flash ? flash.percent : uploading && tftp ? tftp.percent : null;
   const btnLabel = isBusy
     ? "执行中…"
     : board.status === "recovery"
@@ -102,30 +166,42 @@ function BoardCard({ board, selected, onSelect, onRun, busy, flash, tftp }) {
   );
 }
 
+interface MetaState {
+  tftp: TftpInfo;
+  firmware: FirmwareInfo[];
+  pc_ip: string;
+  sim: SimInfo;
+}
+
+interface ScanInfo {
+  count: number;
+  scan_ms: number;
+}
+
 export default function App() {
-  const [boards, setBoards] = useState([]);
-  const [flows, setFlows] = useState({});
-  const [meta, setMeta] = useState({ tftp: {}, firmware: [], pc_ip: "", sim: {} });
-  const [logs, setLogs] = useState([]);
-  const [flashProg, setFlashProg] = useState({});
-  const [tftpProg, setTftpProg] = useState({});
-  const [selectedId, setSelectedId] = useState(null);
-  const [tab, setTab] = useState("terminal");
+  const [boards, setBoards] = useState<Board[]>([]);
+  const [flows, setFlows] = useState<Record<string, BoardFlow>>({});
+  const [meta, setMeta] = useState<MetaState>({ tftp: {}, firmware: [], pc_ip: "", sim: {} });
+  const [logs, setLogs] = useState<UiLog[]>([]);
+  const [flashProg, setFlashProg] = useState<Record<string, FlashProgress>>({});
+  const [tftpProg, setTftpProg] = useState<Record<string, TftpProgress>>({});
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [tab, setTab] = useState<TabKey>("terminal");
   const [firmware, setFirmware] = useState("");
   const [wsOk, setWsOk] = useState(false);
   const [scanning, setScanning] = useState(false);
-  const [scanInfo, setScanInfo] = useState(null);
+  const [scanInfo, setScanInfo] = useState<ScanInfo | null>(null);
   const [toast, setToast] = useState("");
   const [reconnectKey, setReconnectKey] = useState(0);
-  const [termStatus, setTermStatus] = useState("idle");
-  const [view, setView] = useState("demo");
+  const [termStatus, setTermStatus] = useState<TermStatus>("idle");
+  const [view, setView] = useState<ViewKey>("demo");
 
   const firstInitRef = useRef(false);
   const scanningRef = useRef(false);
-  const scanRef = useRef(null);
-  const logEndRef = useRef(null);
+  const scanRef = useRef<(() => void) | null>(null);
+  const logEndRef = useRef<HTMLDivElement | null>(null);
 
-  const applySnapshot = (p) => {
+  const applySnapshot = (p: SnapshotPayload) => {
     const list = p.boards || [];
     setBoards(list);
     setFlows(p.flows || {});
@@ -142,58 +218,62 @@ export default function App() {
 
   useEffect(() => {
     let alive = true;
-    let ws = null;
-    let timer = null;
+    let ws: WebSocket | null = null;
+    let timer: number | null = null;
     const connect = () => {
       ws = new WebSocket(wsUrl("/ws/events"));
       ws.onopen = () => setWsOk(true);
       ws.onclose = () => {
         if (!alive) return;
         setWsOk(false);
-        timer = setTimeout(connect, 1500);
+        timer = window.setTimeout(connect, 1500);
       };
       ws.onerror = () => {
         try {
-          ws.close();
+          ws?.close();
         } catch {
           /* ignore */
         }
       };
-      ws.onmessage = (e) => {
-        let ev;
+      ws.onmessage = (e: MessageEvent<string>) => {
+        let ev: WsEvent;
         try {
-          ev = JSON.parse(e.data);
+          ev = JSON.parse(e.data) as WsEvent;
         } catch {
           return;
         }
-        const p = ev.payload || {};
         if (ev.type === "init") {
-          applySnapshot(p);
+          applySnapshot((ev.payload || {}) as SnapshotPayload);
           if (!firstInitRef.current) {
             firstInitRef.current = true;
-            setTimeout(() => scanRef.current && scanRef.current(), 500);
+            window.setTimeout(() => scanRef.current && scanRef.current(), 500);
           }
         } else if (ev.type === "snapshot") {
-          applySnapshot(p);
+          applySnapshot((ev.payload || {}) as SnapshotPayload);
         } else if (ev.type === "board.updated") {
-          setBoards((prev) => prev.map((b) => (b.id === p.board.id ? p.board : b)));
+          const board = (ev.payload as { board: Board }).board;
+          setBoards((prev) => prev.map((b) => (b.id === board.id ? board : b)));
         } else if (ev.type === "flow.updated") {
-          setFlows((prev) => ({ ...prev, [p.board_id]: p.flow }));
+          const data = ev.payload as { board_id: string; flow: BoardFlow };
+          setFlows((prev) => ({ ...prev, [data.board_id]: data.flow }));
         } else if (ev.type === "log") {
-          setLogs((prev) => [...prev.slice(-399), { ...p, ts: ev.ts }]);
+          const log = ev.payload as LogPayload;
+          setLogs((prev) => [...prev.slice(-399), { ...log, ts: ev.ts ?? Date.now() / 1000 }]);
         } else if (ev.type === "flash.progress") {
-          setFlashProg((prev) => ({ ...prev, [p.board_id]: p }));
+          const fp = ev.payload as FlashProgress;
+          setFlashProg((prev) => ({ ...prev, [fp.board_id]: fp }));
         } else if (ev.type === "tftp.progress") {
-          if (p.board_id) setTftpProg((prev) => ({ ...prev, [p.board_id]: p }));
+          const tp = ev.payload as TftpProgress;
+          if (tp.board_id) setTftpProg((prev) => ({ ...prev, [tp.board_id as string]: tp }));
         }
       };
     };
     connect();
     return () => {
       alive = false;
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       try {
-        ws && ws.close();
+        ws?.close();
       } catch {
         /* ignore */
       }
@@ -220,10 +300,10 @@ export default function App() {
     setScanning(true);
     try {
       const r = await fetch("/api/scan", { method: "POST" });
-      const j = await r.json();
-      if (j.ok) setScanInfo({ count: j.count, scan_ms: j.scan_ms });
-    } catch (e) {
-      setToast(`扫描失败: ${e.message || e}`);
+      const j = (await r.json()) as { ok?: boolean; count?: number; scan_ms?: number };
+      if (j.ok) setScanInfo({ count: j.count ?? 0, scan_ms: j.scan_ms ?? 0 });
+    } catch (e: unknown) {
+      setToast(`扫描失败: ${errMsg(e)}`);
     } finally {
       scanningRef.current = false;
       setScanning(false);
@@ -231,7 +311,7 @@ export default function App() {
   }
   scanRef.current = triggerScan;
 
-  async function handleRun(boardId) {
+  async function handleRun(boardId: string) {
     if (!firmware) {
       setToast("请先选择目标固件");
       return;
@@ -243,13 +323,13 @@ export default function App() {
         body: JSON.stringify({ firmware }),
       });
       if (!r.ok) {
-        const j = await r.json().catch(() => ({}));
+        const j = (await r.json().catch(() => ({}))) as { detail?: string };
         throw new Error(j.detail || `HTTP ${r.status}`);
       }
       setSelectedId(boardId);
       setTab("flow");
-    } catch (e) {
-      setToast(`启动流程失败: ${e.message || e}`);
+    } catch (e: unknown) {
+      setToast(`启动流程失败: ${errMsg(e)}`);
     }
   }
 
@@ -260,12 +340,12 @@ export default function App() {
       setTab("terminal");
       setReconnectKey((k) => k + 1);
       setToast("已重置为初始演示状态");
-    } catch (e) {
-      setToast(`重置失败: ${e.message || e}`);
+    } catch (e: unknown) {
+      setToast(`重置失败: ${errMsg(e)}`);
     }
   }
 
-  function copyText(text, msg = "已复制") {
+  function copyText(text: string, msg = "已复制") {
     try {
       navigator.clipboard?.writeText(text).then(() => setToast(msg)).catch(() => {});
     } catch {
@@ -273,18 +353,19 @@ export default function App() {
     }
   }
 
-  const selected = useMemo(
+  const selected: Board | null = useMemo(
     () => boards.find((b) => b.id === selectedId) || boards[0] || null,
     [boards, selectedId],
   );
-  const boardName = (id) => boards.find((b) => b.id === id)?.name || id || "系统";
-  const flow = selected ? flows[selected.id] : null;
-  const steps = flow?.steps || STEP_DEFS.map((s) => ({ key: s.key, label: s.label, status: "pending" }));
-  const selFlash = selected ? flashProg[selected.id] : null;
-  const selTftp = selected ? tftpProg[selected.id] : null;
+  const boardName = (id: string | null | undefined): string => boards.find((b) => b.id === id)?.name || id || "系统";
+  const flow: BoardFlow | undefined = selected ? flows[selected.id] : undefined;
+  const steps: FlowStep[] =
+    flow?.steps || STEP_DEFS.map((s) => ({ key: s.key, label: s.label, status: "pending" as FlowStepStatus }));
+  const selFlash = selected ? flashProg[selected.id] : undefined;
+  const selTftp = selected ? tftpProg[selected.id] : undefined;
   const selBusy = selected ? BUSY.has(selected.status) || !!flow?.active : false;
-  const telnetDown = selected && (selected.status === "recovery" || selected.status === "flashing");
-  const transfers = Object.entries(tftpProg).filter(([id]) => boards.some((b) => b.id === id));
+  const telnetDown = !!selected && (selected.status === "recovery" || selected.status === "flashing");
+  const transfers: [string, TftpProgress][] = Object.entries(tftpProg).filter(([id]) => boards.some((b) => b.id === id));
 
   return (
     <div className="app">
@@ -397,12 +478,7 @@ export default function App() {
               </div>
 
               <div className="tabs">
-                {[
-                  ["terminal", "终端"],
-                  ["flow", "流程"],
-                  ["transfer", "传输"],
-                  ["logs", "日志"],
-                ].map(([key, label]) => (
+                {TABS.map(([key, label]) => (
                   <button key={key} className={`tab ${tab === key ? "active" : ""}`} onClick={() => setTab(key)}>
                     {label}
                     {key === "flow" && flow?.active && <span className="tab-dot" />}
@@ -475,7 +551,7 @@ export default function App() {
 
                     <div className="steps">
                       {steps.map((s, i) => {
-                        const def = STEP_DEFS.find((d) => d.key === s.key);
+                        const def = STEP_DEFS.find((d) => d.key === s.key) ?? STEP_DEFS[0];
                         return (
                           <div className={`step ${s.status}`} key={s.key}>
                             <div className="step-rail">

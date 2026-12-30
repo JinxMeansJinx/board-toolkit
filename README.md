@@ -13,8 +13,9 @@
 py -3 -m venv .venv
 .venv/Scripts/python.exe -m pip install -r backend/requirements.txt
 
-# 2) 前端构建（已构建到 frontend/dist 的话可跳过）
+# 2) 前端构建（已构建到 frontend/dist 的话可跳过；build 会先做 tsc 类型检查）
 cd frontend && npm install && npm run build && cd ..
+# 单独类型检查：cd frontend && npm run typecheck
 
 # 3) 启动（自动打开 http://127.0.0.1:8765/）
 .venv/Scripts/python.exe start.py
@@ -91,8 +92,11 @@ mcp_server/
   server.py            MCP 服务器（stdio，16 工具 + 2 资源 + 2 提示词）
   test_client.py      MCP 客户端端到端冒烟（虚拟单板；设置 BOARD_TOOLKIT_TEST_NAS=1 时加测真实 NAS）
   profiles.example.json / profiles.local.json(本地，gitignore)   telnet_login 凭据档案
-frontend/              React 18 + Vite + @xterm/xterm
-  src/components/NetScanView.jsx   真实扫 IP 视图（网卡选择、扫描结果、端口详情、Telnet 终端）
+frontend/              React 18 + Vite + TypeScript(strict) + @xterm/xterm
+  src/types.ts         前端共享类型（与后端模型/接口对齐）
+  src/App.tsx          单板维护视图（板卡列表、流程、传输、日志）
+  src/components/NetScanView.tsx   真实扫 IP 视图（网卡选择、扫描结果、端口详情、Telnet 终端）
+  src/components/TerminalView.tsx  xterm.js 终端封装（WS、输入合并、rAF fit）
 start.py / start.bat   一键启动
 ```
 
@@ -174,7 +178,7 @@ AI 客户端 ──stdio──> mcp_server/server.py ──HTTP──> Board Too
 | 二次验证 | SN / MAC / 自定义口令 三种演示 | 按机型配置期望值来源；界面已有"自动填入 + 手工兜底"结构 |
 | TFTP | **真实 UDP 协议**，PC 做服务端，板子 `tftp -g` 拉取 | 工具自动把对应网卡设为静态 IP（`netsh`）并放行 UDP 69 防火墙 |
 | 组播冲包 | 占位协议（UDP 分片 BFL1 + CRC32） | 用 Wireshark 抓内部工具一次成功/失败/空发 + 上电时序 → 替换 `DemoMulticastFlasher` 的编码与传输，上层接口与流程不变 |
-| 前端 | React + xterm.js，事件驱动 | 直接复用；接真机时把 `/ws/terminal` 后端换成真实 Telnet 连接即可 |
+| 前端 | React 18 + Vite + TypeScript + xterm.js，事件驱动 | 直接复用；接真机时把 `/ws/terminal` 后端换成真实 Telnet 连接即可 |
 
 ## 测试
 
